@@ -54,13 +54,14 @@
     } catch {
       saving = false
       api().state.settings.onboarded = wasOnboarded
-      const err = dialog.querySelector('.onboarding-error')
-      if (err) err.textContent = 'Couldn\'t save your choices. They work for now; DealDrop will show this guide again next time.'
       dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
       const inner = dialog.querySelector('.onboarding-dialog')
       if (inner) { inner.classList.remove('tour-active'); inner.removeAttribute('aria-hidden') }
       dialog.inert = false
       dialog.querySelector('button:not(:disabled)')?.focus() // the tour button that had focus is gone
+      // set only once the dialog is exposed again, so screen readers announce it
+      const err = dialog.querySelector('.onboarding-error')
+      if (err) err.textContent = 'Couldn\'t save your choices. They work for now; DealDrop will show this guide again next time.'
       return
     }
     saving = false
