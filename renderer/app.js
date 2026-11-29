@@ -1831,13 +1831,7 @@ function renderSettingsAccounts () {
       signOut.addEventListener('click', async () => {
         if (signOut.disabled) return
         signOut.disabled = true
-        try {
-          setAccounts(await window.api.logout(store))
-          state.wishlist = state.wishlist.filter(item => item.store !== store)
-          updateBadges()
-          renderErrors()
-          navigate(state.page)
-        } finally { signOut.disabled = false }
+        try { await signOutStore(store) } finally { signOut.disabled = false }
       })
       row.appendChild(signOut)
     }
@@ -1969,13 +1963,7 @@ function renderAccounts () {
     const openProfile = () => a?.profileUrl && window.api.openInApp(s, a.profileUrl)
     row.querySelector('.acct-name')?.addEventListener('click', openProfile)
     row.querySelector('.acct-ico')?.addEventListener('click', openProfile)
-    row.querySelector('.acct-out')?.addEventListener('click', async () => {
-      setAccounts(await window.api.logout(s))
-      state.wishlist = state.wishlist.filter(w => w.store !== s)
-      updateBadges()
-      renderErrors()
-      navigate(state.page)
-    })
+    row.querySelector('.acct-out')?.addEventListener('click', () => signOutStore(s))
     const inBtn = row.querySelector('.acct-btn')
     inBtn?.addEventListener('click', () => signInStore(s, inBtn))
     con.appendChild(row)
@@ -1991,6 +1979,19 @@ async function signInStore (store, button) {
     if (String(e) !== 'Cancelled') alert(`${STORES[store]} sign-in failed: ${e}`)
   } finally {
     if (button.isConnected) { button.disabled = false; button.textContent = button.classList.contains('wishlist-signin-btn') ? 'Sign in to ' + STORES[store] : 'Sign in' }
+  }
+}
+
+// Sign-out: on failure keep the account and say so, like sign-in does
+async function signOutStore (store) {
+  try {
+    setAccounts(await window.api.logout(store))
+    state.wishlist = state.wishlist.filter(w => w.store !== store)
+    updateBadges()
+    renderErrors()
+    navigate(state.page)
+  } catch (e) {
+    alert(`${STORES[store]} sign-out failed: ${e}`)
   }
 }
 
