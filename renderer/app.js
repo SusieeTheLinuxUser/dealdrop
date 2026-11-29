@@ -130,6 +130,7 @@ const state = {
   accounts:     { steam: null, gog: null, epic: null },
   sourceErrors: [],
   fetchError:   null,
+  saveError:    null,
   dataSig:      '',   // dataSig() of the last applied snapshot
   dataLoaded:   false,
   lastChecked:  null,
@@ -697,6 +698,13 @@ function renderPaged (container, items, pager, key, makeRow, reveal) {
 
 // ─── Wishlist page ────────────────────────────────────────────────────────────
 
+// The empty state must not read "Wishlist is empty" when the load failed: the sidebar error box says why
+function wishlistEmptyMessage (failed, fetchError, steamPrivate, count) {
+  if (steamPrivate) return 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.'
+  if (failed || fetchError) return 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
+  return count ? 'No games in this store wishlist.' : 'Wishlist is empty.'
+}
+
 function renderWishlist () {
   const $ = id => document.getElementById(id)
   const loginPrompt = $('wishlist-login-prompt'), onSaleWrap = $('wishlist-on-sale')
@@ -761,10 +769,9 @@ function renderWishlist () {
       return
     }
     const steamOnly = state.wishlistTab === 'steam' || (state.wishlistTab === 'all' && state.accounts.steam && !state.accounts.gog && !state.accounts.epic)
-    const message = steamOnly && state.wishlistPrivate
-      ? 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.'
-      : failed.length ? 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
-      : state.wishlist.length ? 'No games in this store wishlist.' : 'Wishlist is empty.'
+    // a store tab only counts its own store's failure; All counts any
+    const tabFailed = state.wishlistTab === 'all' ? failed.length : failed.some(([s]) => s === state.wishlistTab)
+    const message = wishlistEmptyMessage(tabFailed, state.fetchError, steamOnly && state.wishlistPrivate, state.wishlist.length)
     $('wishlist-empty-msg').textContent = message
     showEmptyState(emptyEl, message)
     return
@@ -909,7 +916,7 @@ function makeTargetEditor (w, btn) {
   const save = (targets, message) => {
     const list = btn.closest('.deals-list, .wishlist-list')?.id
     state.settings.priceTargets = targets
-    window.api.saveSettings(state.settings)
+    persistSettings(state.settings)
     state.redrawPending = false
     renderWishlist()
     document.getElementById(list)?.querySelector(`[data-target-key="${CSS.escape(key)}"]`)?.focus()
@@ -1098,6 +1105,19 @@ function renderWishlistDealPanel () {
 
 // ─── Free games page ──────────────────────────────────────────────────────────
 
+// "No free games right now" is only true when the check worked; a failed one says so instead
+function freeEmptyMessage (fetchError, checkInterval) {
+  if (fetchError) return 'Free games could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
+  const mins = Number(checkInterval) || 60
+  return `No free games right now. We check every ${mins < 60 ? mins + ' minutes' : mins / 60 + ' hour' + (mins === 60 ? '' : 's')}.`
+}
+
+// Giveaway sources as main.rs names them in failure(); other sources failing doesn't make "no free games" a lie
+const FREE_SOURCES = ['Epic free games', 'Steam free games', 'Steam free to keep', 'Steam free weekends', 'GamerPower giveaways']
+function freeSourceFailed (sourceErrors) {
+  return sourceErrors.some(e => FREE_SOURCES.some(name => e.startsWith(name + ': ')))
+}
+
 function renderFreeGames () {
   const gridFree  = document.getElementById('grid-free')
   const gridWknd  = document.getElementById('grid-weekends')
@@ -1134,8 +1154,7 @@ function renderFreeGames () {
       emptyEl.style.display = 'none'
       return
     }
-    const mins = Number(state.settings.checkInterval) || 60
-    const message = `No free games right now. We check every ${mins < 60 ? mins + ' minutes' : mins / 60 + ' hour' + (mins === 60 ? '' : 's')}.`
+    const message = freeEmptyMessage(state.fetchError || freeSourceFailed(state.sourceErrors), state.settings.checkInterval)
     document.getElementById('free-empty-copy').textContent = message
     showEmptyState(emptyEl, message)
     return
@@ -1525,7 +1544,7 @@ function syncSaleTheme () {
   // A failed check (e.g. offline at login) is not "the sale ended": main.rs pushes this prefix via failure()
   const failed = state.sourceErrors.some(e => e.startsWith('Steam sale detection:'))
   const next = nextTheme(s, failed ? null : state.liveSale?.key ?? '', state.onboardingOpen && state.onboardingThemePicked)
-  if (next.theme !== s.theme || next.lastSaleTheme !== s.lastSaleTheme) { Object.assign(s, next); window.api.saveSettings(s) }
+  if (next.theme !== s.theme || next.lastSaleTheme !== s.lastSaleTheme) { Object.assign(s, next); persistSettings(s) }
   applyTheme()
 }
 
@@ -1585,7 +1604,7 @@ function renderThemeGrid () {
     b.addEventListener('click', () => {
       s.theme = key
       if (!isSale) s.baseTheme = key
-      window.api.saveSettings(s)
+      persistSettings(s)
       applyTheme(); renderThemeGrid()
     })
     grid.appendChild(b)
@@ -1621,7 +1640,7 @@ function toggleRows (con, rows, after) {
       btn.classList.toggle('on')
       s[r.key] = btn.classList.contains('on')
       btn.setAttribute('aria-pressed', String(s[r.key]))
-      window.api.saveSettings(s)
+      persistSettings(s)
       after?.()
     })
     if (r.threshold) {
@@ -1629,7 +1648,7 @@ function toggleRows (con, rows, after) {
       const select = document.createElement('select'); select.setAttribute('aria-label', `${r.label} notification threshold`)
       r.cuts.forEach(cut => select.add(new Option(`at ${cut}%+ off`, String(cut))))
       select.value = String(s[r.threshold]); select.disabled = !s[r.key]
-      select.addEventListener('change', () => { s[r.threshold] = Number(select.value); window.api.saveSettings(s) })
+      select.addEventListener('change', () => { s[r.threshold] = Number(select.value); persistSettings(s) })
       controls.append(select, toggle); row.append(copy, controls)
       toggle.addEventListener('click', () => { select.disabled = !s[r.key] })
     } else row.append(copy, toggle)
@@ -1697,8 +1716,8 @@ function renderLauncherPrefs () {
       b.setAttribute('aria-pressed', String(state.settings[key] === c.key))
       b.addEventListener('click', async () => {
         state.settings[key] = c.key
-        await window.api.saveSettings(state.settings)
-        state.launchers = await window.api.launchers()
+        await persistSettings(state.settings)
+        state.launchers = await window.api.launchers().catch(() => state.launchers)
         renderLauncherPrefs()
       })
       grid.appendChild(b)
@@ -1729,7 +1748,7 @@ function renderSettings () {
       ig.querySelectorAll('.interval-btn').forEach(x => { x.classList.remove('active'); x.setAttribute('aria-pressed', 'false') })
       b.classList.add('active'); b.setAttribute('aria-pressed', 'true')
       s.checkInterval = mins
-      window.api.saveSettings(s)
+      persistSettings(s)
     })
     ig.appendChild(b)
   })
@@ -1749,7 +1768,7 @@ function hideTitle (title, button) {
   const list = button?.closest('.deals-list, .game-grid')
   const index = list ? [...list.querySelectorAll('.hide-title')].indexOf(button) : -1
   state.settings.hidden = [...state.settings.hidden, shown].slice(-500)
-  window.api.saveSettings(state.settings)
+  persistSettings(state.settings)
   renderDeals()
   renderStoreSales()
   renderFreeGames()
@@ -1785,7 +1804,7 @@ function renderHiddenGames () {
   // the pressed row goes away: focus the Unhide now in its place, or the summary once the list is empty
   const unhide = (hidden, index) => {
     state.settings.hidden = hidden
-    window.api.saveSettings(state.settings)
+    persistSettings(state.settings)
     renderHiddenGames(); renderDeals(); renderStoreSales(); renderFreeGames(); updateBadges()
     const buttons = con.querySelectorAll('.hidden-game-row button')
     ;(buttons[Math.min(index, buttons.length - 1)] ?? con.querySelector('p'))?.focus()
@@ -1821,13 +1840,7 @@ function renderSettingsAccounts () {
       signOut.addEventListener('click', async () => {
         if (signOut.disabled) return
         signOut.disabled = true
-        try {
-          setAccounts(await window.api.logout(store))
-          state.wishlist = state.wishlist.filter(item => item.store !== store)
-          updateBadges()
-          renderErrors()
-          navigate(state.page)
-        } finally { signOut.disabled = false }
+        try { await signOutStore(store) } finally { signOut.disabled = false }
       })
       row.appendChild(signOut)
     }
@@ -1959,13 +1972,7 @@ function renderAccounts () {
     const openProfile = () => a?.profileUrl && window.api.openInApp(s, a.profileUrl)
     row.querySelector('.acct-name')?.addEventListener('click', openProfile)
     row.querySelector('.acct-ico')?.addEventListener('click', openProfile)
-    row.querySelector('.acct-out')?.addEventListener('click', async () => {
-      setAccounts(await window.api.logout(s))
-      state.wishlist = state.wishlist.filter(w => w.store !== s)
-      updateBadges()
-      renderErrors()
-      navigate(state.page)
-    })
+    row.querySelector('.acct-out')?.addEventListener('click', () => signOutStore(s))
     const inBtn = row.querySelector('.acct-btn')
     inBtn?.addEventListener('click', () => signInStore(s, inBtn))
     con.appendChild(row)
@@ -1984,6 +1991,19 @@ async function signInStore (store, button) {
   }
 }
 
+// Sign-out: on failure keep the account and say so, like sign-in does
+async function signOutStore (store) {
+  try {
+    setAccounts(await window.api.logout(store))
+    state.wishlist = state.wishlist.filter(w => w.store !== store)
+    updateBadges()
+    renderErrors()
+    navigate(state.page)
+  } catch (e) {
+    alert(`${STORES[store]} sign-out failed: ${e}`)
+  }
+}
+
 // A redraw would delete an open price-target editor and what was typed in it; it's done when the editor closes
 const deferRedraw = () => document.querySelector(`#page-${state.page} .target-editor`) ? (state.redrawPending = true) : false
 
@@ -1995,6 +2015,18 @@ function setAccounts (acc) {
 }
 
 // ─── Data loading ─────────────────────────────────────────────────────────────
+
+// Every settings save goes through here. A rejected save is shown in the error box instead of
+// vanishing; the value stays in state.settings, so the next successful save writes it.
+function persistSettings (s) {
+  return window.api.saveSettings(s).then(() => {
+    if (state.saveError) { state.saveError = null; renderErrors() }
+  }, e => {
+    console.error('[saveSettings]', e)
+    state.saveError = `Couldn't save settings: ${String(e).slice(0, 90)}`
+    renderErrors()
+  })
+}
 
 async function loadData (force = false) {
   if (state.refreshing) return
@@ -2014,6 +2046,7 @@ async function loadData (force = false) {
     renderErrors()
     if (force) announceStatus('Update failed')
     if (!state.dataLoaded) { state.dataLoaded = true; navigate(state.page) }
+    else if (!deferRedraw()) { renderWishlist(); renderFreeGames() } // their empty states must stop saying the last check worked
   } finally {
     state.refreshing = false
     buttons.forEach(([btn, label]) => { if (btn) { btn.disabled = false; btn.textContent = label; btn.removeAttribute('aria-busy') } })
@@ -2028,6 +2061,7 @@ function renderErrors () {
   if (!box) return
   const lines = [
     state.fetchError,
+    state.saveError,
     ...state.sourceErrors,
     state.dealsError && `Hot deals: ${state.dealsError}`,
     state.updateError && `Update: ${state.updateError}`,
@@ -2231,7 +2265,7 @@ async function init () {
     clearTimeout(resetSettingsTimer); resetSettingsArmed = false; btn.disabled = true
     resetSettings()
     try {
-      await window.api.saveSettings(state.settings)
+      await persistSettings(state.settings)
       applyTheme(); navigate('free', false)
     } finally { btn.disabled = false }
   })

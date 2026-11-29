@@ -1,5 +1,5 @@
 (() => {
-  let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1
+  let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1, saving = false
   let tourOverlay = null, tourIndex = -1
   const api = () => window.dealDropOnboarding
   const labels = ['Welcome', 'Appearance', 'Notifications', 'Stores & launchers', 'Done']
@@ -10,6 +10,22 @@
     { selector: null, title: 'Stay in the tray', copy: 'Closing this window hides DealDrop in the tray. Choose Quit from the tray menu to exit.' },
   ]
   const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b }
+  // Sign-in from the tour: the tour (or the whole dialog) can close while the store window is
+  // still open, so every step after the await first checks that the dialog still exists.
+  async function onboardingSignIn (key, b) {
+    if (!dialog) return
+    dialog.querySelector('.onboarding-error').textContent = ''
+    b.disabled = true; b.textContent = 'Opening…'
+    try {
+      api().setAccounts(await window.api.login(key))
+      if (!dialog) return
+      await api().loadData(); render()
+    } catch {
+      if (!dialog) return
+      dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
+      b.disabled = false; b.textContent = 'Try again'
+    }
+  }
   function start () {
     if (dialog) return
     api().closeShortcutsDialog?.()
@@ -25,11 +41,31 @@
     panel.style.height = 'auto'
     panel.style.height = Math.min(panel.scrollHeight, innerHeight - 24) + 'px'
   }
-  function finish () {
-    if (!dialog) return
+  // Finishing saves the settings first: a failed save keeps the dialog open and says so,
+  // instead of claiming "You're all set" with nothing written. Finish never saves twice.
+  async function finish () {
+    if (!dialog || saving) return
+    saving = true
+    dialog.inert = true // no choices, Next or "Show me around" while the save is in flight
+    const wasOnboarded = api().state.settings.onboarded
     api().state.settings.onboarded = true
+    try {
+      await window.api.saveSettings(api().state.settings)
+    } catch {
+      saving = false
+      api().state.settings.onboarded = wasOnboarded
+      dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
+      const inner = dialog.querySelector('.onboarding-dialog')
+      if (inner) { inner.classList.remove('tour-active'); inner.removeAttribute('aria-hidden') }
+      dialog.inert = false
+      dialog.querySelector('button:not(:disabled)')?.focus() // the tour button that had focus is gone
+      // set only once the dialog is exposed again, so screen readers announce it
+      const err = dialog.querySelector('.onboarding-error')
+      if (err) err.textContent = 'Couldn\'t save your choices. They work for now; DealDrop will show this guide again next time.'
+      return
+    }
+    saving = false
     api().state.onboardingOpen = false
-    window.api.saveSettings(api().state.settings)
     document.removeEventListener('keydown', keydown); removeEventListener('resize', fitDialog); dialog.remove(); dialog = null
     if (api().state.page === 'settings') api().renderSettings()
     returnFocus?.focus?.()
@@ -99,12 +135,7 @@
         status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
         if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
         row.appendChild(status)
-        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', async e => {
-          dialog.querySelector('.onboarding-error').textContent = ''
-          const b = e.currentTarget; b.disabled = true; b.textContent = 'Opening…'
-          try { setAccounts(await window.api.login(key)); await api().loadData(); render() }
-          catch { dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'; b.disabled = false; b.textContent = 'Try again' }
-        }); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
+        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget)); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
         body.appendChild(row)
         if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 1) {
           const pref = key === 'gog' ? 'launcherGog' : 'launcherEpic', label = document.createElement('label'); label.className = 'onboarding-pref'
