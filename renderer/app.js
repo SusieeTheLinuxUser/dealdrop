@@ -697,6 +697,13 @@ function renderPaged (container, items, pager, key, makeRow, reveal) {
 
 // ─── Wishlist page ────────────────────────────────────────────────────────────
 
+// The empty state must not read "Wishlist is empty" when the load failed: the sidebar error box says why
+function wishlistEmptyMessage (failed, fetchError, steamPrivate, count) {
+  if (steamPrivate) return 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.'
+  if (failed || fetchError) return 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
+  return count ? 'No games in this store wishlist.' : 'Wishlist is empty.'
+}
+
 function renderWishlist () {
   const $ = id => document.getElementById(id)
   const loginPrompt = $('wishlist-login-prompt'), onSaleWrap = $('wishlist-on-sale')
@@ -761,10 +768,7 @@ function renderWishlist () {
       return
     }
     const steamOnly = state.wishlistTab === 'steam' || (state.wishlistTab === 'all' && state.accounts.steam && !state.accounts.gog && !state.accounts.epic)
-    const message = steamOnly && state.wishlistPrivate
-      ? 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.'
-      : failed.length ? 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
-      : state.wishlist.length ? 'No games in this store wishlist.' : 'Wishlist is empty.'
+    const message = wishlistEmptyMessage(failed.length, state.fetchError, steamOnly && state.wishlistPrivate, state.wishlist.length)
     $('wishlist-empty-msg').textContent = message
     showEmptyState(emptyEl, message)
     return
