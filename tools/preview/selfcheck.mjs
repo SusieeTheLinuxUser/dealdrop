@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const app = readFileSync(new URL('../../renderer/app.js', import.meta.url), 'utf8')
+const onboardingJs = readFileSync(new URL('../../renderer/onboarding.js', import.meta.url), 'utf8')
+const onboardingCss = readFileSync(new URL('../../renderer/onboarding.css', import.meta.url), 'utf8')
 function between (start, end) {
   const from = app.indexOf(start), to = app.indexOf(end, from)
   assert(from >= 0 && to > from, `Could not find ${start}`)
@@ -27,6 +29,8 @@ vm.runInContext([
   between('function seenIds (', '\nconst unseen'),
   between('function updateRefreshAge (', '\nfunction updateLastCheckedLabels'),
   between('const PAGE_SIZE', '\n// Rows for the first'),
+  between('function wishlistEmptyMessage', '\nfunction renderWishlist'),
+  between('function freeEmptyMessage', '\nfunction renderFreeGames'),
   between('const BASE_THEMES = {', '\nfunction applyTheme'),
   between('function nextTheme (', '\nfunction syncSaleTheme'),
   between('function wishlistLowestTag (', '\n// ─── Price targets'),
@@ -35,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -397,6 +401,176 @@ assert.equal(h.offeredUpdate({ version: '1.0.0', viaRepo: true }), null) // a re
 assert.equal(h.offeredUpdate(null), null)
 assert.equal(h.updateAfterCheck(null, offered, true), offered)
 
+// An empty wishlist right after a failed check is not "Wishlist is empty"
+assert.equal(h.wishlistEmptyMessage(0, null, false, 0), 'Wishlist is empty.')
+assert.equal(h.wishlistEmptyMessage(0, null, false, 2), 'No games in this store wishlist.')
+assert.equal(h.wishlistEmptyMessage(1, null, false, 0), 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.')
+assert.equal(h.wishlistEmptyMessage(0, 'Couldn\'t update: offline', false, 0), 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.', 'a failed check must not read "Wishlist is empty"')
+assert.equal(h.wishlistEmptyMessage(0, null, true, 0), 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.')
+
+// "No free games right now" is only true when the check worked; a failed check says so instead
+assert.equal(h.freeEmptyMessage(null, 60), 'No free games right now. We check every 1 hour.')
+assert.equal(h.freeEmptyMessage(null, 15), 'No free games right now. We check every 15 minutes.')
+assert.equal(h.freeEmptyMessage(null, 240), 'No free games right now. We check every 4 hours.')
+assert.equal(h.freeEmptyMessage('Couldn\'t update: offline', 60), 'Free games could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.', 'a failed check must not read "No free games right now"')
+
+// Sign-out: a failed logout keeps the account and says so (the same alert style as sign-in)
+{
+  const alerts = [], errs = [], navigated = []
+  let gotAccounts
+  const logoutAnswer = { value: null, fail: false }
+  const ctx = vm.createContext({
+    alert: msg => alerts.push(msg),
+    setAccounts: a => { gotAccounts = a },
+    updateBadges: () => {},
+    renderErrors: () => errs.push(1),
+    navigate: page => navigated.push(page),
+    state: { wishlist: [{ store: 'gog' }, { store: 'steam' }] },
+    console,
+  })
+  ctx.window = { api: { logout: () => logoutAnswer.fail ? Promise.reject('config locked') : Promise.resolve(logoutAnswer.value) } }
+  vm.runInContext([
+    between('const STORES = ', '\nfunction storeKeyFor'),
+    between('async function signOutStore', '\n// A redraw would delete'),
+    'globalThis.signOutStore = signOutStore',
+  ].join('\n'), ctx)
+  logoutAnswer.value = { steam: { name: 'kai' }, gog: null, epic: null }
+  await ctx.signOutStore('steam')
+  assert.equal(gotAccounts?.steam?.name, 'kai')
+  assert.equal(JSON.stringify(ctx.state.wishlist), '[{"store":"gog"}]')
+  assert.equal(alerts.length, 0)
+  assert.equal(navigated.length, 1)
+  logoutAnswer.fail = true
+  await ctx.signOutStore('gog')
+  assert.equal(alerts[0], 'GOG sign-out failed: config locked', 'a failed sign-out must say so')
+  assert.equal(JSON.stringify(ctx.state.wishlist), '[{"store":"gog"}]', 'a failed sign-out keeps the wishlist rows')
+  assert.equal(gotAccounts?.steam?.name, 'kai', 'a failed sign-out does not replace the accounts')
+  assert.equal(navigated.length, 1, 'a failed sign-out does not navigate')
+}
+
+// Settings saves are fire-and-forget; a rejection lands in the error box instead of vanishing
+{
+  const errs = []
+  const saveAnswer = { fail: false, value: null }
+  const ctx = vm.createContext({
+    state: { saveError: null },
+    renderErrors: () => errs.push(1),
+    console,
+  })
+  ctx.window = { api: { saveSettings: () => saveAnswer.fail ? Promise.reject('disk full') : Promise.resolve(saveAnswer.value) } }
+  vm.runInContext(between('function persistSettings', '\nasync function loadData') + '\nglobalThis.persistSettings = persistSettings', ctx)
+  saveAnswer.fail = true
+  await ctx.persistSettings({ theme: 'forest' })
+  assert.equal(ctx.state.saveError, 'Couldn\'t save settings: disk full', 'a rejected save must reach the error box')
+  assert.equal(errs.length, 1)
+  saveAnswer.fail = false
+  await ctx.persistSettings({ theme: 'forest' })
+  assert.equal(ctx.state.saveError, null, 'a successful save clears the error')
+  assert.equal(errs.length, 2)
+  await ctx.persistSettings({})
+  assert.equal(errs.length, 2, 'an already-clear error is not re-rendered')
+}
+
+// Onboarding: finish() runs against a mocked dialog so its save outcome is observable
+const onbBetween = (start, end) => {
+  const from = onboardingJs.indexOf(start), to = onboardingJs.indexOf(end, from)
+  assert(from >= 0 && to > from, `Could not find ${start}`)
+  return onboardingJs.slice(from, to).trim()
+}
+function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
+  const errEl = { textContent: '' }
+  const inner = { classList: { remove () {} }, removeAttribute () {} }
+  const dialog = {
+    removed: false,
+    remove () { this.removed = true },
+    classList: { remove () {} },
+    querySelector: sel => sel === '.onboarding-error' ? errEl : sel === '.onboarding-dialog' ? inner : null,
+  }
+  const onbState = { settings: { onboarded: false }, onboardingOpen: true, page: 'free' }
+  const calls = { save: 0, render: 0, renderSettings: 0, loadData: 0, accounts: null }
+  const ctx = vm.createContext({
+    dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin,
+    btn: { disabled: false, textContent: '' },
+    document: { removeEventListener () {} },
+    removeEventListener () {},
+    window: {},
+  })
+  vm.runInContext([
+    'var dialog = globalThis.dialog, returnFocus = null, saving = false',
+    'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
+    'function render () { calls.render++ }',
+    'function keydown () {}', // stubs for the module-level listeners finish() detaches
+    'function fitDialog () {}',
+    'window.api = { saveSettings: () => { calls.save++; return saveImpl() }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
+    onbBetween('async function finish', '\n  function keydown'),
+    onbBetween('async function onboardingSignIn', '\n  function start ()'),
+  ].join('\n'), ctx)
+  return { ctx, errEl, dialog, onbState, calls }
+}
+{
+  // a failed save keeps the dialog open, says so, and does not claim onboarded
+  const { ctx, errEl, dialog, onbState, calls } = makeOnbCtx(() => Promise.reject('disk full'), () => Promise.resolve({}))
+  await ctx.finish()
+  assert.equal(calls.save, 1)
+  assert.equal(dialog.removed, false, 'a failed save must not close the dialog')
+  assert.equal(onbState.settings.onboarded, false, 'a failed save must not leave onboarded set')
+  assert.equal(onbState.onboardingOpen, true)
+  assert.match(errEl.textContent, /save/i, 'a failed save must say so')
+  assert.equal(calls.renderSettings, 0)
+}
+{
+  // a successful save closes as before
+  const { ctx, errEl, dialog, onbState, calls } = makeOnbCtx(() => Promise.resolve(), () => Promise.resolve({}))
+  await ctx.finish()
+  assert.equal(calls.save, 1)
+  assert.equal(dialog.removed, true)
+  assert.equal(onbState.settings.onboarded, true)
+  assert.equal(onbState.onboardingOpen, false)
+  assert.equal(errEl.textContent, '')
+}
+{
+  // Finish pressed twice while the first save is still in flight saves once
+  let release
+  const { ctx, dialog, calls } = makeOnbCtx(() => new Promise(r => { release = r }), () => Promise.resolve({}))
+  const first = ctx.finish()
+  await ctx.finish()
+  release()
+  await first
+  assert.equal(calls.save, 1, 'Finish must not save twice')
+  assert.equal(dialog.removed, true)
+}
+{
+  // Sign-in finishing after the tour closed must not crash (it used to render() on a closed dialog)
+  const { ctx, calls, errEl } = makeOnbCtx(() => Promise.resolve(), () => Promise.resolve({ steam: { name: 'kai' } }), true)
+  await ctx.onboardingSignIn('steam', ctx.btn)
+  assert.equal(calls.accounts?.steam?.name, 'kai')
+  assert.equal(calls.render, 0, 'a closed dialog is not rendered')
+  assert.equal(errEl.textContent, '')
+}
+{
+  // a rejected sign-in with the dialog open says so and restores the button
+  const { ctx, errEl, calls } = makeOnbCtx(() => Promise.resolve(), () => Promise.reject('window closed'), false)
+  await ctx.onboardingSignIn('steam', ctx.btn)
+  assert.equal(errEl.textContent, 'Sign-in did not finish. You can try later in Settings.')
+  assert.equal(ctx.btn.disabled, false)
+  assert.equal(ctx.btn.textContent, 'Try again')
+  assert.equal(calls.accounts, null)
+}
+{
+  // a rejected sign-in after the dialog closed stays quiet
+  const { ctx, errEl } = makeOnbCtx(() => Promise.resolve(), () => Promise.reject('window closed'), true)
+  await ctx.onboardingSignIn('steam', ctx.btn)
+  assert.equal(errEl.textContent, '')
+}
+{
+  // a completed sign-in with the dialog open refreshes the data and re-renders the step
+  const { ctx, calls } = makeOnbCtx(() => Promise.resolve(), () => Promise.resolve({ steam: { name: 'kai' } }), false)
+  await ctx.onboardingSignIn('steam', ctx.btn)
+  assert.equal(calls.accounts?.steam?.name, 'kai')
+  assert.equal(calls.loadData, 1)
+  assert.equal(calls.render, 1)
+}
+
 // the sidebar "Update to vX" box is not a live region: a newly offered version must be said once
 // through #app-status (a repeat of the same version stays silent, a newer one is announced again)
 {
@@ -484,8 +658,6 @@ assert.match(app, /announceStatus\('Loading…'\)/, 'skeleton loading must reach
 assert.equal((app.match(/showEmptyState\(emptyEl, /g) ?? []).length, 7, 'every empty-state branch must go through showEmptyState')
 
 // ─── audit items that were already right, pinned as regression tests ───
-const onboardingJs = readFileSync(new URL('../../renderer/onboarding.js', import.meta.url), 'utf8')
-const onboardingCss = readFileSync(new URL('../../renderer/onboarding.css', import.meta.url), 'utf8')
 // (1) every button and link has a name: the remaining icon-only buttons and the account buttons
 assert.match(index, /id="btn-min"[^>]*aria-label="Minimize window"/)
 assert.match(index, /id="btn-close"[^>]*aria-label="Close window"/)
@@ -528,4 +700,4 @@ assert.match(onboardingCss, /:focus-visible\{outline:2px solid var\(--acc\)/)
 assert.doesNotMatch(css, /outline:\s*(none|0\b)/)
 assert.doesNotMatch(onboardingCss, /outline:\s*(none|0\b)/)
 
-console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games, seen deals, list paging, next sale, refresh age, sale themes, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
+console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games, seen deals, list paging, next sale, refresh age, sale themes, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
