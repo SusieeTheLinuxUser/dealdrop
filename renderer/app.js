@@ -1102,6 +1102,13 @@ function renderWishlistDealPanel () {
 
 // ─── Free games page ──────────────────────────────────────────────────────────
 
+// "No free games right now" is only true when the check worked; a failed one says so instead
+function freeEmptyMessage (fetchError, checkInterval) {
+  if (fetchError) return 'Free games could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
+  const mins = Number(checkInterval) || 60
+  return `No free games right now. We check every ${mins < 60 ? mins + ' minutes' : mins / 60 + ' hour' + (mins === 60 ? '' : 's')}.`
+}
+
 function renderFreeGames () {
   const gridFree  = document.getElementById('grid-free')
   const gridWknd  = document.getElementById('grid-weekends')
@@ -1138,8 +1145,7 @@ function renderFreeGames () {
       emptyEl.style.display = 'none'
       return
     }
-    const mins = Number(state.settings.checkInterval) || 60
-    const message = `No free games right now. We check every ${mins < 60 ? mins + ' minutes' : mins / 60 + ' hour' + (mins === 60 ? '' : 's')}.`
+    const message = freeEmptyMessage(state.fetchError, state.settings.checkInterval)
     document.getElementById('free-empty-copy').textContent = message
     showEmptyState(emptyEl, message)
     return
