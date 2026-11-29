@@ -10,6 +10,22 @@
     { selector: null, title: 'Stay in the tray', copy: 'Closing this window hides DealDrop in the tray. Choose Quit from the tray menu to exit.' },
   ]
   const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b }
+  // Sign-in from the tour: the tour (or the whole dialog) can close while the store window is
+  // still open, so every step after the await first checks that the dialog still exists.
+  async function onboardingSignIn (key, b) {
+    if (!dialog) return
+    dialog.querySelector('.onboarding-error').textContent = ''
+    b.disabled = true; b.textContent = 'Opening…'
+    try {
+      api().setAccounts(await window.api.login(key))
+      if (!dialog) return
+      await api().loadData(); render()
+    } catch {
+      if (!dialog) return
+      dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
+      b.disabled = false; b.textContent = 'Try again'
+    }
+  }
   function start () {
     if (dialog) return
     api().closeShortcutsDialog?.()
@@ -115,12 +131,7 @@
         status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
         if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
         row.appendChild(status)
-        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', async e => {
-          dialog.querySelector('.onboarding-error').textContent = ''
-          const b = e.currentTarget; b.disabled = true; b.textContent = 'Opening…'
-          try { setAccounts(await window.api.login(key)); await api().loadData(); render() }
-          catch { dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'; b.disabled = false; b.textContent = 'Try again' }
-        }); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
+        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget)); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
         body.appendChild(row)
         if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 1) {
           const pref = key === 'gog' ? 'launcherGog' : 'launcherEpic', label = document.createElement('label'); label.className = 'onboarding-pref'
