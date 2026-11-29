@@ -769,7 +769,9 @@ function renderWishlist () {
       return
     }
     const steamOnly = state.wishlistTab === 'steam' || (state.wishlistTab === 'all' && state.accounts.steam && !state.accounts.gog && !state.accounts.epic)
-    const message = wishlistEmptyMessage(failed.length, state.fetchError, steamOnly && state.wishlistPrivate, state.wishlist.length)
+    // a store tab only counts its own store's failure; All counts any
+    const tabFailed = state.wishlistTab === 'all' ? failed.length : failed.some(([s]) => s === state.wishlistTab)
+    const message = wishlistEmptyMessage(tabFailed, state.fetchError, steamOnly && state.wishlistPrivate, state.wishlist.length)
     $('wishlist-empty-msg').textContent = message
     showEmptyState(emptyEl, message)
     return
@@ -1110,6 +1112,12 @@ function freeEmptyMessage (fetchError, checkInterval) {
   return `No free games right now. We check every ${mins < 60 ? mins + ' minutes' : mins / 60 + ' hour' + (mins === 60 ? '' : 's')}.`
 }
 
+// Giveaway sources as main.rs names them in failure(); other sources failing doesn't make "no free games" a lie
+const FREE_SOURCES = ['Epic free games', 'Steam free games', 'Steam free to keep', 'Steam free weekends', 'GamerPower giveaways']
+function freeSourceFailed (sourceErrors) {
+  return sourceErrors.some(e => FREE_SOURCES.some(name => e.startsWith(name + ': ')))
+}
+
 function renderFreeGames () {
   const gridFree  = document.getElementById('grid-free')
   const gridWknd  = document.getElementById('grid-weekends')
@@ -1146,7 +1154,7 @@ function renderFreeGames () {
       emptyEl.style.display = 'none'
       return
     }
-    const message = freeEmptyMessage(state.fetchError, state.settings.checkInterval)
+    const message = freeEmptyMessage(state.fetchError || freeSourceFailed(state.sourceErrors), state.settings.checkInterval)
     document.getElementById('free-empty-copy').textContent = message
     showEmptyState(emptyEl, message)
     return
@@ -2038,6 +2046,7 @@ async function loadData (force = false) {
     renderErrors()
     if (force) announceStatus('Update failed')
     if (!state.dataLoaded) { state.dataLoaded = true; navigate(state.page) }
+    else if (!deferRedraw()) { renderWishlist(); renderFreeGames() } // their empty states must stop saying the last check worked
   } finally {
     state.refreshing = false
     buttons.forEach(([btn, label]) => { if (btn) { btn.disabled = false; btn.textContent = label; btn.removeAttribute('aria-busy') } })

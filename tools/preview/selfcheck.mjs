@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -409,6 +409,10 @@ assert.equal(h.wishlistEmptyMessage(0, 'Couldn\'t update: offline', false, 0), '
 assert.equal(h.wishlistEmptyMessage(0, null, true, 0), 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.')
 
 // "No free games right now" is only true when the check worked; a failed check says so instead
+assert.equal(h.freeSourceFailed(['Epic free games: HTTP 500']), true, 'a failed giveaway source makes the empty state say so')
+assert.equal(h.freeSourceFailed(['GamerPower giveaways: timeout', 'Epic sales: x']), true)
+assert.equal(h.freeSourceFailed(['Epic sales: HTTP 500', 'Steam sale detection: offline', 'GamerPower loot: x']), false, 'unrelated sources are not giveaway failures')
+assert.equal(h.freeSourceFailed([]), false)
 assert.equal(h.freeEmptyMessage(null, 60), 'No free games right now. We check every 1 hour.')
 assert.equal(h.freeEmptyMessage(null, 15), 'No free games right now. We check every 15 minutes.')
 assert.equal(h.freeEmptyMessage(null, 240), 'No free games right now. We check every 4 hours.')

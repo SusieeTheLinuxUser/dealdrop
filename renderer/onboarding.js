@@ -46,6 +46,7 @@
   async function finish () {
     if (!dialog || saving) return
     saving = true
+    dialog.inert = true // no choices, Next or "Show me around" while the save is in flight
     const wasOnboarded = api().state.settings.onboarded
     api().state.settings.onboarded = true
     try {
@@ -58,6 +59,8 @@
       dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
       const inner = dialog.querySelector('.onboarding-dialog')
       if (inner) { inner.classList.remove('tour-active'); inner.removeAttribute('aria-hidden') }
+      dialog.inert = false
+      dialog.querySelector('button:not(:disabled)')?.focus() // the tour button that had focus is gone
       return
     }
     saving = false
