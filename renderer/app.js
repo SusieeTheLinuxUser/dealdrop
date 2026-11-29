@@ -130,6 +130,7 @@ const state = {
   accounts:     { steam: null, gog: null, epic: null },
   sourceErrors: [],
   fetchError:   null,
+  saveError:    null,
   dataSig:      '',   // dataSig() of the last applied snapshot
   dataLoaded:   false,
   lastChecked:  null,
@@ -913,7 +914,7 @@ function makeTargetEditor (w, btn) {
   const save = (targets, message) => {
     const list = btn.closest('.deals-list, .wishlist-list')?.id
     state.settings.priceTargets = targets
-    window.api.saveSettings(state.settings)
+    persistSettings(state.settings)
     state.redrawPending = false
     renderWishlist()
     document.getElementById(list)?.querySelector(`[data-target-key="${CSS.escape(key)}"]`)?.focus()
@@ -1535,7 +1536,7 @@ function syncSaleTheme () {
   // A failed check (e.g. offline at login) is not "the sale ended": main.rs pushes this prefix via failure()
   const failed = state.sourceErrors.some(e => e.startsWith('Steam sale detection:'))
   const next = nextTheme(s, failed ? null : state.liveSale?.key ?? '', state.onboardingOpen && state.onboardingThemePicked)
-  if (next.theme !== s.theme || next.lastSaleTheme !== s.lastSaleTheme) { Object.assign(s, next); window.api.saveSettings(s) }
+  if (next.theme !== s.theme || next.lastSaleTheme !== s.lastSaleTheme) { Object.assign(s, next); persistSettings(s) }
   applyTheme()
 }
 
@@ -1595,7 +1596,7 @@ function renderThemeGrid () {
     b.addEventListener('click', () => {
       s.theme = key
       if (!isSale) s.baseTheme = key
-      window.api.saveSettings(s)
+      persistSettings(s)
       applyTheme(); renderThemeGrid()
     })
     grid.appendChild(b)
@@ -1631,7 +1632,7 @@ function toggleRows (con, rows, after) {
       btn.classList.toggle('on')
       s[r.key] = btn.classList.contains('on')
       btn.setAttribute('aria-pressed', String(s[r.key]))
-      window.api.saveSettings(s)
+      persistSettings(s)
       after?.()
     })
     if (r.threshold) {
@@ -1639,7 +1640,7 @@ function toggleRows (con, rows, after) {
       const select = document.createElement('select'); select.setAttribute('aria-label', `${r.label} notification threshold`)
       r.cuts.forEach(cut => select.add(new Option(`at ${cut}%+ off`, String(cut))))
       select.value = String(s[r.threshold]); select.disabled = !s[r.key]
-      select.addEventListener('change', () => { s[r.threshold] = Number(select.value); window.api.saveSettings(s) })
+      select.addEventListener('change', () => { s[r.threshold] = Number(select.value); persistSettings(s) })
       controls.append(select, toggle); row.append(copy, controls)
       toggle.addEventListener('click', () => { select.disabled = !s[r.key] })
     } else row.append(copy, toggle)
@@ -1707,8 +1708,8 @@ function renderLauncherPrefs () {
       b.setAttribute('aria-pressed', String(state.settings[key] === c.key))
       b.addEventListener('click', async () => {
         state.settings[key] = c.key
-        await window.api.saveSettings(state.settings)
-        state.launchers = await window.api.launchers()
+        await persistSettings(state.settings)
+        state.launchers = await window.api.launchers().catch(() => state.launchers)
         renderLauncherPrefs()
       })
       grid.appendChild(b)
@@ -1739,7 +1740,7 @@ function renderSettings () {
       ig.querySelectorAll('.interval-btn').forEach(x => { x.classList.remove('active'); x.setAttribute('aria-pressed', 'false') })
       b.classList.add('active'); b.setAttribute('aria-pressed', 'true')
       s.checkInterval = mins
-      window.api.saveSettings(s)
+      persistSettings(s)
     })
     ig.appendChild(b)
   })
@@ -1759,7 +1760,7 @@ function hideTitle (title, button) {
   const list = button?.closest('.deals-list, .game-grid')
   const index = list ? [...list.querySelectorAll('.hide-title')].indexOf(button) : -1
   state.settings.hidden = [...state.settings.hidden, shown].slice(-500)
-  window.api.saveSettings(state.settings)
+  persistSettings(state.settings)
   renderDeals()
   renderStoreSales()
   renderFreeGames()
@@ -1795,7 +1796,7 @@ function renderHiddenGames () {
   // the pressed row goes away: focus the Unhide now in its place, or the summary once the list is empty
   const unhide = (hidden, index) => {
     state.settings.hidden = hidden
-    window.api.saveSettings(state.settings)
+    persistSettings(state.settings)
     renderHiddenGames(); renderDeals(); renderStoreSales(); renderFreeGames(); updateBadges()
     const buttons = con.querySelectorAll('.hidden-game-row button')
     ;(buttons[Math.min(index, buttons.length - 1)] ?? con.querySelector('p'))?.focus()
@@ -2007,6 +2008,18 @@ function setAccounts (acc) {
 
 // ─── Data loading ─────────────────────────────────────────────────────────────
 
+// Every settings save goes through here. A rejected save is shown in the error box instead of
+// vanishing; the value stays in state.settings, so the next successful save writes it.
+function persistSettings (s) {
+  return window.api.saveSettings(s).then(() => {
+    if (state.saveError) { state.saveError = null; renderErrors() }
+  }, e => {
+    console.error('[saveSettings]', e)
+    state.saveError = `Couldn't save settings: ${String(e).slice(0, 90)}`
+    renderErrors()
+  })
+}
+
 async function loadData (force = false) {
   if (state.refreshing) return
   state.refreshing = true
@@ -2039,6 +2052,7 @@ function renderErrors () {
   if (!box) return
   const lines = [
     state.fetchError,
+    state.saveError,
     ...state.sourceErrors,
     state.dealsError && `Hot deals: ${state.dealsError}`,
     state.updateError && `Update: ${state.updateError}`,
@@ -2242,7 +2256,7 @@ async function init () {
     clearTimeout(resetSettingsTimer); resetSettingsArmed = false; btn.disabled = true
     resetSettings()
     try {
-      await window.api.saveSettings(state.settings)
+      await persistSettings(state.settings)
       applyTheme(); navigate('free', false)
     } finally { btn.disabled = false }
   })
