@@ -1,5 +1,5 @@
 (() => {
-  let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1
+  let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1, saving = false
   let tourOverlay = null, tourIndex = -1
   const api = () => window.dealDropOnboarding
   const labels = ['Welcome', 'Appearance', 'Notifications', 'Stores & launchers', 'Done']
@@ -25,11 +25,27 @@
     panel.style.height = 'auto'
     panel.style.height = Math.min(panel.scrollHeight, innerHeight - 24) + 'px'
   }
-  function finish () {
-    if (!dialog) return
+  // Finishing saves the settings first: a failed save keeps the dialog open and says so,
+  // instead of claiming "You're all set" with nothing written. Finish never saves twice.
+  async function finish () {
+    if (!dialog || saving) return
+    saving = true
+    const wasOnboarded = api().state.settings.onboarded
     api().state.settings.onboarded = true
+    try {
+      await window.api.saveSettings(api().state.settings)
+    } catch {
+      saving = false
+      api().state.settings.onboarded = wasOnboarded
+      const err = dialog.querySelector('.onboarding-error')
+      if (err) err.textContent = 'Couldn\'t save your choices. They work for now; DealDrop will show this guide again next time.'
+      dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
+      const inner = dialog.querySelector('.onboarding-dialog')
+      if (inner) { inner.classList.remove('tour-active'); inner.removeAttribute('aria-hidden') }
+      return
+    }
+    saving = false
     api().state.onboardingOpen = false
-    window.api.saveSettings(api().state.settings)
     document.removeEventListener('keydown', keydown); removeEventListener('resize', fitDialog); dialog.remove(); dialog = null
     if (api().state.page === 'settings') api().renderSettings()
     returnFocus?.focus?.()
