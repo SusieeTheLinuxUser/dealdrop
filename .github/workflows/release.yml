@@ -34,13 +34,23 @@ jobs:
         with:
           workspaces: src-tauri
       - run: cargo install tauri-cli --version "=2.11.4" --locked
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+      # Upload by release id, not tag: given a tag, tauri-action v1 also rewrites the existing
+      # release's name and body, which would blank the notes written for the Linux release.
+      - name: Find the release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: cargo tauri
-          tagName: ${{ inputs.tag }}
-          releaseName: DealDrop ${{ inputs.tag }}
+          releaseId: ${{ steps.release.outputs.id }}
           args: ${{ matrix.args }}
       # A .sha256 next to each file (sha256sum format, bare file name), as release-linux.sh does for the Flatpak
       - name: Upload checksums
