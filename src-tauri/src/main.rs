@@ -908,12 +908,15 @@ fn target_notice(hits: &[TargetHit]) -> Option<Notice> {
 
 fn notify_targets(app: &AppHandle, st: &AppState, generation: u64, items: &[WishItem]) {
     // Check and write under one lock: a poll from before an account change must neither notify nor record.
-    let n = st.edit_at(Some(generation), |d| {
-        let (hits, fired) = target_hits(items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden);
-        d.fired_targets = fired;
-        target_notice(&hits)
-    }).flatten();
+    let n = st.edit_at(Some(generation), |d| record_targets(d, items)).flatten();
     if let Some(n) = n { notify(app, &n.title, &n.body); }
+}
+
+/// Record which targets fired and return the notice for the new hits.
+fn record_targets(d: &mut Db, items: &[WishItem]) -> Option<Notice> {
+    let (hits, fired) = target_hits(items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden);
+    d.fired_targets = fired;
+    target_notice(&hits)
 }
 
 /// Keep targets from $0.01 to $10,000 (rounded to cents) on "store:id" keys, at most 500.
@@ -2241,13 +2244,13 @@ mod tests {
         let items = [item];
         // The account changes while the poll is still fetching.
         st.edit(|d| { super::signed_out(d, "steam"); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-        // Its target step lands afterwards (the same single-lock check+write notify_targets does): nothing is recorded.
-        assert!(st.edit_at(Some(generation), |d| {
-            let (hits, fired) = target_hits(&items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden);
-            d.fired_targets = fired;
-            target_notice(&hits)
-        }).is_none());
+        // Its target step lands afterwards (what notify_targets runs): nothing is recorded or notified.
+        assert!(st.edit_at(Some(generation), |d| super::record_targets(d, &items)).is_none());
         assert!(st.read(|d| d.fired_targets.is_empty()));
+        // A current poll still fires and records the same hit, so the setup above really is a hit.
+        let now = st.account_generation.load(Ordering::SeqCst);
+        assert!(st.edit_at(Some(now), |d| super::record_targets(d, &items)).flatten().is_some());
+        assert!(st.read(|d| !d.fired_targets.is_empty()));
         let _ = std::fs::remove_file(&st.path);
     }
 
