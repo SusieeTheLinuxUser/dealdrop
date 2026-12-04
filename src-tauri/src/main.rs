@@ -606,7 +606,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
     if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &proton); }
-    notify_targets(app, st, &fresh); // setting a target is the opt-in, so no extra toggle
+    notify_targets(app, st, generation, &fresh); // setting a target is the opt-in, so no extra toggle
     if settings.notify_big_deal { notify_big_deals(app, st, &deals, &proton); }
 
     Snapshot {
@@ -906,10 +906,14 @@ fn target_notice(hits: &[TargetHit]) -> Option<Notice> {
     }
 }
 
-fn notify_targets(app: &AppHandle, st: &AppState, items: &[WishItem]) {
-    let (hits, fired) = st.read(|d| target_hits(items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden));
-    if let Some(n) = target_notice(&hits) { notify(app, &n.title, &n.body); }
-    st.edit(|d| d.fired_targets = fired);
+fn notify_targets(app: &AppHandle, st: &AppState, generation: u64, items: &[WishItem]) {
+    // Check and write under one lock: a poll from before an account change must neither notify nor record.
+    let n = st.edit_at(Some(generation), |d| {
+        let (hits, fired) = target_hits(items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden);
+        d.fired_targets = fired;
+        target_notice(&hits)
+    }).flatten();
+    if let Some(n) = n { notify(app, &n.title, &n.body); }
 }
 
 /// Keep targets from $0.01 to $10,000 (rounded to cents) on "store:id" keys, at most 500.
@@ -2220,6 +2224,30 @@ mod tests {
         // Its remember step lands afterwards: the new account must not inherit the old account's sale keys.
         assert!(st.edit_at(Some(generation), |d| remember_wishlist(&mut d.seen_sale_ids, &items, 20)).is_none());
         assert!(st.read(|d| d.seen_sale_ids.is_empty()));
+        let _ = std::fs::remove_file(&st.path);
+    }
+
+    #[test]
+    fn a_stale_poll_does_not_fire_price_targets_after_an_account_change() {
+        let st = test_state(Db {
+            steam_id: Some("1".into()),
+            settings: Settings { price_targets: HashMap::from([("steam:1".to_string(), 10.0)]), ..Default::default() },
+            ..Default::default()
+        });
+        let generation = st.account_generation.load(Ordering::SeqCst);
+        let mut item = wish("1", "Hades", Some(50));
+        item.price_info.as_mut().unwrap().fin = 5.0;
+        item.price_info.as_mut().unwrap().currency = Some("USD".into());
+        let items = [item];
+        // The account changes while the poll is still fetching.
+        st.edit(|d| { super::signed_out(d, "steam"); st.account_generation.fetch_add(1, Ordering::SeqCst); });
+        // Its target step lands afterwards (the same single-lock check+write notify_targets does): nothing is recorded.
+        assert!(st.edit_at(Some(generation), |d| {
+            let (hits, fired) = target_hits(&items, &d.settings.price_targets, &d.fired_targets, &d.settings.hidden);
+            d.fired_targets = fired;
+            target_notice(&hits)
+        }).is_none());
+        assert!(st.read(|d| d.fired_targets.is_empty()));
         let _ = std::fs::remove_file(&st.path);
     }
 
