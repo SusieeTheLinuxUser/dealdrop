@@ -2268,6 +2268,10 @@ pub(crate) mod unit {
                     format!("{h}  {f}\n{h}  {f}"), String::new(), h.to_string() ] {
             assert_eq!(super::parse_sha256(&bad, f), None, "{bad:?}");
         }
+        // the digest itself must hex-encode to the same string (sha2 0.11 dropped `{:x}` on digests)
+        let sums = format!("{h}  {f}\n");
+        assert!(super::verify_sha256(b"abc", &sums, f).is_ok());
+        assert!(super::verify_sha256(b"abd", &sums, f).is_err());
     }
 
     #[test]
