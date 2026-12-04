@@ -71,7 +71,16 @@ The manifest is `flatpak/com.dealdrop.desktop.yml`; it builds the app inside the
 - Keep PRs focused — one feature or fix per PR
 - No need for a formal issue first for small things, just open the PR
 - Large features: open an issue to discuss first so work doesn't get duplicated
+- AI-assisted PRs are welcome. Say so in the PR description (which tool or model)
 
 ## Code style
 
 `cargo fmt`-style Rust; in `renderer/` match the surrounding style — 2-space indents, single quotes, `const`/`let` only.
+
+## Reporting bugs
+
+Open an issue at https://github.com/SusieeTheLinuxUser/dealdrop/issues with steps to reproduce, what you expected, what happened, and your OS and DealDrop version. Security problems: see [SECURITY.md](SECURITY.md).
+
+## License
+
+Contributions are under the repo's license, MIT. See [LICENSE](LICENSE).
