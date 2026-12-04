@@ -167,12 +167,17 @@ struct AppState {
 
 impl AppState {
     /// Mutate the db and persist it (0600: it holds API keys and tokens).
-    fn edit<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T {
+    fn edit<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T { self.edit_at(None, f).unwrap() }
+    /// `edit` for a poll that started at account generation `at` (`None`: not a poll): once the account
+    /// changed, nothing is written. Login and logout bump the generation under the same lock, so the
+    /// check and the write can't be split.
+    fn edit_at<T>(&self, at: Option<u64>, f: impl FnOnce(&mut Db) -> T) -> Option<T> {
         let mut db = self.db.lock().unwrap();
+        if at.is_some_and(|at| self.account_generation.load(Ordering::SeqCst) != at) { return None; }
         let out = f(&mut db);
-        if CONFIG_STUCK.get().is_some() { return out; } // never overwrite a config.json we couldn't read or move aside
+        if CONFIG_STUCK.get().is_some() { return Some(out); } // never overwrite a config.json we couldn't read or move aside
         self.save(&db);
-        out
+        Some(out)
     }
     /// Write the db to disk; a failure is kept in `save_error` (and printed), a success clears it.
     fn save(&self, db: &Db) {
@@ -320,7 +325,7 @@ async fn poll(app: &AppHandle) -> Snapshot {
     };
     let snap = loop {
         let generation = st.account_generation.load(Ordering::SeqCst);
-        let snap = run_poll(app, &st).await;
+        let snap = run_poll(app, &st, generation).await;
         let mut snapshot = st.snapshot.lock().unwrap();
         if st.account_generation.load(Ordering::SeqCst) != generation { continue; }
         *snapshot = Some(snap.clone());
@@ -423,7 +428,7 @@ fn is_new_sale(last: Option<&str>, key: &str) -> bool {
     last.is_none_or(|l| l != key && l != "steam-sale" && key != "steam-sale")
 }
 
-async fn run_poll(app: &AppHandle, st: &AppState) -> Snapshot {
+async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let (settings, steam_id, gog, epic) = st.read(|d| {
         (d.settings.clone(), d.steam_id.clone(), d.gog.clone(), d.epic.clone())
     });
@@ -600,7 +605,7 @@ async fn run_poll(app: &AppHandle, st: &AppState) -> Snapshot {
     proton.ids.extend(ids);
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
-    if settings.notify_wishlist_sale { notify_wishlist(app, st, &fresh, &proton); }
+    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &proton); }
     notify_targets(app, st, &fresh); // setting a target is the opt-in, so no extra toggle
     if settings.notify_big_deal { notify_big_deals(app, st, &deals, &proton); }
 
@@ -850,10 +855,15 @@ fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u3
     for w in items { if discount(w) < 5 { seen.remove(&sale_key(w)); } }
 }
 
-fn notify_wishlist(app: &AppHandle, st: &AppState, items: &[WishItem], proton: &Proton) {
-    let (fresh, min_cut) = st.read(|d| (fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, d.settings.wishlist_min_cut), d.settings.wishlist_min_cut));
-    if let Some(n) = wishlist_notice(&fresh, proton) { notify(app, &n.title, &n.body); }
-    st.edit(|d| remember_wishlist(&mut d.seen_sale_ids, items, min_cut));
+fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], proton: &Proton) {
+    // Check and write under one lock: a poll from before an account change must neither notify nor record.
+    let n = st.edit_at(Some(at), |d| {
+        let min_cut = d.settings.wishlist_min_cut;
+        let n = wishlist_notice(&fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, min_cut), proton);
+        remember_wishlist(&mut d.seen_sale_ids, items, min_cut);
+        n
+    }).flatten();
+    if let Some(n) = n { notify(app, &n.title, &n.body); }
 }
 
 /// Price compared with a target: the cheaper offer elsewhere if any (the link the UI opens), else the store's own.
@@ -1003,8 +1013,7 @@ async fn steam_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let id = stores::steam_login(&app).await?;
     let (name, avatar) = steam_profile(&id).await;
-    st.edit(|d| steam_signed_in(d, id, name, avatar));
-    st.account_generation.fetch_add(1, Ordering::SeqCst);
+    st.edit(|d| { steam_signed_in(d, id, name, avatar); st.account_generation.fetch_add(1, Ordering::SeqCst); });
     *st.snapshot.lock().unwrap() = None;
     Ok(accounts(&st))
 }
@@ -1013,8 +1022,7 @@ async fn steam_login(app: AppHandle) -> Result<Accounts, String> {
 async fn gog_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let t = stores::gog_login(&app).await?;
-    st.edit(|d| d.gog = Some(t));
-    st.account_generation.fetch_add(1, Ordering::SeqCst);
+    st.edit(|d| { d.gog = Some(t); st.account_generation.fetch_add(1, Ordering::SeqCst); });
     *st.snapshot.lock().unwrap() = None;
     Ok(accounts(&st))
 }
@@ -1023,8 +1031,7 @@ async fn gog_login(app: AppHandle) -> Result<Accounts, String> {
 async fn epic_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let t = stores::epic_login(&app).await?;
-    st.edit(|d| d.epic = Some(t));
-    st.account_generation.fetch_add(1, Ordering::SeqCst);
+    st.edit(|d| { d.epic = Some(t); st.account_generation.fetch_add(1, Ordering::SeqCst); });
     *st.snapshot.lock().unwrap() = None;
     Ok(accounts(&st))
 }
@@ -1042,8 +1049,7 @@ fn signed_out(d: &mut Db, store: &str) {
 
 #[tauri::command]
 fn logout(st: State<AppState>, store: String) -> Accounts {
-    st.edit(|d| signed_out(d, &store));
-    st.account_generation.fetch_add(1, Ordering::SeqCst);
+    st.edit(|d| { signed_out(d, &store); st.account_generation.fetch_add(1, Ordering::SeqCst); });
     if let Some(s) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
     accounts(&st)
 }
@@ -1336,6 +1342,7 @@ fn main() {
 mod tests {
     use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, CS_BLOCKED, normalize_title, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, should_prime, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Prime, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn a_cached_time_in_the_future_is_neither_stale_nor_forgotten() {
@@ -2201,6 +2208,19 @@ mod tests {
         assert!(db.epic.is_some() && db.gog.is_some() && db.seen_sale_ids.len() == 2);
         super::signed_out(&mut db, "epic");
         assert!(db.epic.is_none() && db.gog.is_some() && db.seen_sale_ids.len() == 1);
+    }
+
+    #[test]
+    fn a_stale_poll_does_not_re_mark_sales_after_an_account_change() {
+        let st = test_state(Db { steam_id: Some("1".into()), seen_sale_ids: ["steam:9".into()].into(), ..Default::default() });
+        let generation = st.account_generation.load(Ordering::SeqCst);
+        let items = [wish("1", "Hades", Some(50))];
+        // The account changes while the poll is still fetching.
+        st.edit(|d| { super::signed_out(d, "steam"); st.account_generation.fetch_add(1, Ordering::SeqCst); });
+        // Its remember step lands afterwards: the new account must not inherit the old account's sale keys.
+        assert!(st.edit_at(Some(generation), |d| remember_wishlist(&mut d.seen_sale_ids, &items, 20)).is_none());
+        assert!(st.read(|d| d.seen_sale_ids.is_empty()));
+        let _ = std::fs::remove_file(&st.path);
     }
 
     #[test]
