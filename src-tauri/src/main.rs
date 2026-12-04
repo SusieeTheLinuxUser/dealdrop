@@ -856,14 +856,14 @@ fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u3
 }
 
 fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], proton: &Proton) {
-    // Check and write under one lock: a poll from before an account change must neither notify nor record.
-    let n = st.edit_at(Some(at), |d| {
+    // Check, notify and write under one lock: a poll from before an account change must neither notify nor record,
+    // and a logout cannot slip in between the check and the notice.
+    st.edit_at(Some(at), |d| {
         let min_cut = d.settings.wishlist_min_cut;
         let n = wishlist_notice(&fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, min_cut), proton);
+        if let Some(n) = n { notify(app, &n.title, &n.body); }
         remember_wishlist(&mut d.seen_sale_ids, items, min_cut);
-        n
-    }).flatten();
-    if let Some(n) = n { notify(app, &n.title, &n.body); }
+    });
 }
 
 /// Price compared with a target: the cheaper offer elsewhere if any (the link the UI opens), else the store's own.
@@ -907,9 +907,8 @@ fn target_notice(hits: &[TargetHit]) -> Option<Notice> {
 }
 
 fn notify_targets(app: &AppHandle, st: &AppState, generation: u64, items: &[WishItem]) {
-    // Check and write under one lock: a poll from before an account change must neither notify nor record.
-    let n = st.edit_at(Some(generation), |d| record_targets(d, items)).flatten();
-    if let Some(n) = n { notify(app, &n.title, &n.body); }
+    // Check, notify and write under one lock (see notify_wishlist).
+    st.edit_at(Some(generation), |d| if let Some(n) = record_targets(d, items) { notify(app, &n.title, &n.body); });
 }
 
 /// Record which targets fired and return the notice for the new hits.
