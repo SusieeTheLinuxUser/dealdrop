@@ -232,7 +232,8 @@ fn parse_sha256(text: &str, file: &str) -> Option<String> {
 fn verify_sha256(bundle: &[u8], sums: &str, file: &str) -> R<()> {
     use sha2::{Digest, Sha256};
     let want = parse_sha256(sums, file).ok_or("The update's checksum file isn't valid, so it wasn't installed")?;
-    if format!("{:x}", Sha256::digest(bundle)) == want { Ok(()) }
+    let got: String = Sha256::digest(bundle).iter().map(|b| format!("{b:02x}")).collect();
+    if got == want { Ok(()) }
     else { Err("The downloaded update doesn't match its checksum, so it wasn't installed. Try again later".into()) }
 }
 
