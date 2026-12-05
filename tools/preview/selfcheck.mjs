@@ -548,6 +548,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   const { ctx, calls, errEl } = makeOnbCtx(() => Promise.resolve(), () => Promise.resolve({ steam: { name: 'kai' } }), true)
   await ctx.onboardingSignIn('steam', ctx.btn)
   assert.equal(calls.accounts?.steam?.name, 'kai')
+  assert.equal(calls.loadData, 1, 'the new account\'s data loads even though the tour closed')
   assert.equal(calls.render, 0, 'a closed dialog is not rendered')
   assert.equal(errEl.textContent, '')
 }

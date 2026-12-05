@@ -18,8 +18,9 @@
     b.disabled = true; b.textContent = 'Opening…'
     try {
       api().setAccounts(await window.api.login(key))
+      await api().loadData() // even after the tour closed: the new account's data must still load
       if (!dialog) return
-      await api().loadData(); render()
+      render()
     } catch {
       if (!dialog) return
       dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
