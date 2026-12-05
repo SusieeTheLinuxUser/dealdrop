@@ -235,6 +235,18 @@ fn with_count(label: &str, n: usize) -> String {
     if n > 0 { format!("{label} ({n})") } else { label.into() }
 }
 
+/// Show the latest snapshot's counts in the tray. Queued on the main thread, which runs callers in
+/// order and reads the snapshot only then, so a slower caller can't put older counts back (a poll
+/// that finished just before a sign-out). No lock is held across the tray calls, which wait for the
+/// main thread when made from elsewhere.
+fn refresh_tray(app: &AppHandle) {
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let snap = h.state::<AppState>().snapshot.lock().unwrap().clone();
+        if let Some(snap) = snap { update_tray(&h, &snap); }
+    });
+}
+
 fn update_tray(app: &AppHandle, snap: &Snapshot) {
     let hidden = app.state::<AppState>().read(|d| d.settings.hidden.clone());
     let (free, sale) = tray_counts(snap, &hidden);
@@ -332,7 +344,7 @@ async fn poll(app: &AppHandle) -> Snapshot {
         break snap;
     };
     let _ = app.emit("data-update", &snap);
-    update_tray(app, &snap);
+    refresh_tray(app);
     snap
 }
 
@@ -989,8 +1001,7 @@ fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) {
     });
     if changed { st.wake.notify_one(); }
     // hiding a game changes the tray counts now, not at the next poll
-    let snap = st.snapshot.lock().unwrap().clone();
-    if let Some(snap) = snap { update_tray(&app, &snap); }
+    refresh_tray(&app);
 }
 
 #[tauri::command]
@@ -1056,9 +1067,9 @@ fn signed_out(d: &mut Db, store: &str) {
 #[tauri::command]
 fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
     st.edit(|d| { signed_out(d, &store); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    let snap = st.snapshot.lock().unwrap().as_mut().map(|s| { s.wishlist.retain(|w| w.store != store); s.clone() });
+    if let Some(s) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
     // the store's sale count leaves the tray now, not at the next poll
-    if let Some(snap) = snap { update_tray(&app, &snap); }
+    refresh_tray(&app);
     accounts(&st)
 }
 
