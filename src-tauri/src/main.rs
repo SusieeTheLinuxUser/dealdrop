@@ -330,10 +330,15 @@ fn sale_soon_notice(sale: &Sale) -> (String, String) {
 
 async fn poll(app: &AppHandle) -> Snapshot {
     let st = app.state::<AppState>();
-    // One poll at a time; a second caller just waits for the first one's result.
-    let Ok(_guard) = st.poll_lock.try_lock() else {
-        let _ = st.poll_lock.lock().await;
-        return st.snapshot.lock().unwrap().clone().unwrap_or_default();
+    // One poll at a time; a second caller just waits for the first one's result, unless a sign-in
+    // cleared it meanwhile: then it polls itself rather than hand the UI an empty snapshot.
+    let _guard = match st.poll_lock.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            let g = st.poll_lock.lock().await;
+            if let Some(s) = st.snapshot.lock().unwrap().clone() { return s; }
+            g
+        }
     };
     let snap = loop {
         let generation = st.account_generation.load(Ordering::SeqCst);
