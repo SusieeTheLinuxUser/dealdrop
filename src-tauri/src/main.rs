@@ -1054,9 +1054,11 @@ fn signed_out(d: &mut Db, store: &str) {
 }
 
 #[tauri::command]
-fn logout(st: State<AppState>, store: String) -> Accounts {
+fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
     st.edit(|d| { signed_out(d, &store); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    if let Some(s) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
+    let snap = st.snapshot.lock().unwrap().as_mut().map(|s| { s.wishlist.retain(|w| w.store != store); s.clone() });
+    // the store's sale count leaves the tray now, not at the next poll
+    if let Some(snap) = snap { update_tray(&app, &snap); }
     accounts(&st)
 }
 
