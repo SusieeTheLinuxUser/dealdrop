@@ -617,18 +617,20 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let fd_ids: Vec<String> = frees().filter_map(|g| g.app_id.clone()).chain(deals_all().filter_map(|d| d.app_id.clone())).collect();
     let w_titles: Vec<String> = wishlist.iter().filter(|w| w.app_id.is_none()).map(|w| w.name.clone()).collect();
     let w_ids: Vec<String> = wishlist.iter().filter_map(|w| w.app_id.clone()).collect();
-    // One merged lookup pass over both lists: a title or appid present in the free/deal lists AND
-    // the wishlist is dispatched once (two concurrent passes would both miss the cache and send
-    // the same request; two sequential ones are what made the poll slow). The caps above already
-    // hold the combined budget the two old sequential passes had.
-    let all_titles: Vec<String> = fd_titles.into_iter().chain(w_titles).collect();
-    let all_ids: Vec<String> = fd_ids.into_iter().chain(w_ids).collect();
+    // One lookup pass over both lists, dispatched together: a title or appid present in the
+    // free/deal lists AND the wishlist is asked about once (two concurrent passes would both
+    // miss the cache and send the same request; two sequential ones are what made the poll
+    // slow). Each list keeps its OWN share of the lookup caps, so a long free/deal list can't
+    // starve the wishlist of matches (the caps are per group, like the old per-pass caps).
     let (attach_res, proton_res) = tokio::join!(
         attach_cheapest_in(&mut wishlist, cs_stores),
         async {
-            let ids = steam_matches(st, &all_titles).await;
-            let all: Vec<String> = all_ids.iter().cloned().chain(ids.values().cloned()).collect();
-            let tiers = proton_tiers(st, &all).await;
+            let ids = steam_matches(st, &[&fd_titles, &w_titles]).await;
+            let fd_all: Vec<String> = fd_ids.iter().cloned()
+                .chain(fd_titles.iter().filter_map(|t| ids.get(&norm_title(t)).cloned())).collect();
+            let w_all: Vec<String> = w_ids.iter().cloned()
+                .chain(w_titles.iter().filter_map(|t| ids.get(&norm_title(t)).cloned())).collect();
+            let tiers = proton_tiers(st, &[&fd_all, &w_all]).await;
             (ids, tiers)
         },
     );
@@ -679,14 +681,13 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
 const PROTON_TTL_MS: u64 = 7 * 86_400_000;
 /// A game not listed for this long is dropped from the cache.
 const PROTON_FORGET_MS: u64 = 30 * 86_400_000;
-/// ProtonDB lookups per poll (4 at a time): a big wishlist fills in over a few polls instead of
-/// hammering ProtonDB. The free/deal and wishlist lists are matched in ONE merged pass, so this is
-/// twice the old per-pass cap (the two sequential passes together had the same budget).
-const PROTON_PER_POLL: usize = 60 * 2;
-/// Steam store searches per poll, likewise one merged pass over the free/deal and wishlist titles:
-/// they share Steam's rate limit with the sales and wishlist fetches, so a big GOG/Epic wishlist
-/// is matched over a few polls instead.
-const STEAM_MATCH_PER_POLL: usize = 20 * 2;
+/// ProtonDB lookups per group per poll (4 at a time): the free/deal and wishlist lists are
+/// separate groups, so a big one can't eat the other's share. A big wishlist still fills in
+/// over a few polls instead of hammering ProtonDB.
+const PROTON_PER_POLL: usize = 60;
+/// Steam store searches per group per poll, same reason; they share Steam's rate limit with
+/// the sales and wishlist fetches, so a big GOG/Epic wishlist is matched over a few polls instead.
+const STEAM_MATCH_PER_POLL: usize = 20;
 
 /// Keys that need a lookup: missing from the cache or older than a week, at most `cap`.
 fn proton_stale(cache: &HashMap<String, ProtonEntry>, ids: &[String], now: u64, cap: usize) -> Vec<String> {
@@ -713,42 +714,56 @@ fn proton_known(cache: &HashMap<String, ProtonEntry>, ids: &[String]) -> HashMap
     ids.iter().filter_map(|id| Some((id.clone(), cache.get(id)?.tier.clone()?))).collect()
 }
 
-/// Cached answers for `keys` (`Db.proton` or `Db.steam_ids`, picked by `cache`/`cache_mut`),
-/// first asking `ask` about the missing and week-old ones (at most `cap`), 4 at a time.
-async fn proton_cached<F: std::future::Future<Output = R<Option<String>>>>(
-    st: &AppState, keys: &[String], cap: usize,
+/// Keys that need a lookup across several groups: missing from the cache or older than a week,
+/// at most `cap` PER GROUP (so a long first group can't eat another group's share), duplicates
+/// across groups dispatched once.
+fn proton_stale_groups(cache: &HashMap<String, ProtonEntry>, groups: &[&[String]], now: u64, cap: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for g in groups { out.extend(proton_stale(cache, g, now, cap)); }
+    let mut seen = HashSet::new();
+    out.retain(|k| seen.insert(k.clone()));
+    out
+}
+
+/// Cached answers for the keys of several `groups` (`Db.proton` or `Db.steam_ids`, picked by
+/// `cache`/`cache_mut`), first asking `ask` about the missing and week-old ones (per-group cap),
+/// 4 at a time.
+async fn proton_cached_groups<F: std::future::Future<Output = R<Option<String>>>>(
+    st: &AppState, groups: &[&[String]], cap: usize,
     cache: fn(&Db) -> &HashMap<String, ProtonEntry>, cache_mut: fn(&mut Db) -> &mut HashMap<String, ProtonEntry>,
     ask: impl Fn(String) -> F,
 ) -> HashMap<String, String> {
     let now = now_ms();
-    let stale: Vec<String> = st.read(|d| proton_stale(cache(d), keys, now, cap));
+    let stale: Vec<String> = st.read(|d| proton_stale_groups(cache(d), groups, now, cap));
     use futures::StreamExt;
     let got: Vec<(String, R<Option<String>>)> = futures::stream::iter(stale)
         .map(|k| { let a = ask(k.clone()); async move { (k, a.await) } })
         .buffer_unordered(4).collect().await;
-    if got.is_empty() { return st.read(|d| proton_known(cache(d), keys)); }
-    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known(cache(d), keys) })
+    let all: Vec<String> = groups.iter().flat_map(|g| g.iter().cloned()).collect();
+    if got.is_empty() { return st.read(|d| proton_known(cache(d), &all)); }
+    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known(cache(d), &all) })
 }
 
-/// Steam appid → ProtonDB tier for `ids` from the cache, first looking up the missing and week-old ones.
-/// Linux only: the tier says how a game runs through Proton, which means nothing on Windows/macOS.
-/// A failed lookup keeps the old entry and is retried next poll; it's not worth an error box.
-async fn proton_tiers(st: &AppState, ids: &[String]) -> HashMap<String, String> {
+/// Steam appid → ProtonDB tier for the `id_groups` from the cache, first looking up the missing
+/// and week-old ones (per-group cap). Linux only: the tier says how a game runs through Proton,
+/// which means nothing on Windows/macOS. A failed lookup keeps the old entry and is retried
+/// next poll; it's not worth an error box.
+async fn proton_tiers(st: &AppState, id_groups: &[&[String]]) -> HashMap<String, String> {
     if !cfg!(target_os = "linux") { return HashMap::new(); }
-    let mut uniq = HashSet::new();
-    let ids: Vec<String> = ids.iter().filter(|id| uniq.insert(*id)).cloned().collect();
-    proton_cached(st, &ids, PROTON_PER_POLL, |d| &d.proton, |d| &mut d.proton, |id| async move { protondb_tier(&id).await }).await
+    proton_cached_groups(st, id_groups, PROTON_PER_POLL, |d| &d.proton, |d| &mut d.proton, |id| async move { protondb_tier(&id).await }).await
 }
 
-/// Listed title → Steam appid for games listed without one (Epic, GOG, other stores), matched by
-/// title (`steam_appid_for_title`, only a confident match) and cached by `norm_title` in `Db.steam_ids`
-/// like the tiers. Linux only, like the tiers it feeds.
-async fn steam_matches(st: &AppState, titles: &[String]) -> HashMap<String, String> {
+/// Listed title → Steam appid for the `title_groups` (games listed without one: Epic, GOG, other
+/// stores), matched by title (`steam_appid_for_title`, only a confident match) and cached by
+/// `norm_title` in `Db.steam_ids` like the tiers. Linux only, like the tiers it feeds.
+async fn steam_matches(st: &AppState, title_groups: &[&[String]]) -> HashMap<String, String> {
     if !cfg!(target_os = "linux") { return HashMap::new(); }
     let mut uniq = HashSet::new();
-    let titles: Vec<&String> = titles.iter().filter(|t| uniq.insert(*t)).collect();
-    let keys: Vec<String> = titles.iter().map(|t| norm_title(t)).filter(|k| !k.is_empty()).collect();
-    let ids = proton_cached(st, &keys, STEAM_MATCH_PER_POLL, |d| &d.steam_ids, |d| &mut d.steam_ids, |k| async move { steam_appid_for_title(&k).await }).await;
+    let titles: Vec<&String> = title_groups.iter().flat_map(|g| g.iter()).filter(|t| uniq.insert(*t)).collect();
+    let key_groups: Vec<Vec<String>> = title_groups.iter()
+        .map(|g| g.iter().map(|t| norm_title(t)).filter(|k| !k.is_empty()).collect()).collect();
+    let key_refs: Vec<&[String]> = key_groups.iter().map(|g| g.as_slice()).collect();
+    let ids = proton_cached_groups(st, &key_refs, STEAM_MATCH_PER_POLL, |d| &d.steam_ids, |d| &mut d.steam_ids, |k| async move { steam_appid_for_title(&k).await }).await;
     titles.into_iter().filter_map(|t| Some((t.clone(), ids.get(&norm_title(t))?.clone()))).collect()
 }
 
@@ -1541,6 +1556,25 @@ mod tests {
         assert_eq!(msg.chars().count(), "Epic sales: ".len() + 400);
         assert!(msg.ends_with('🎮'));
         assert!(msg.is_char_boundary(msg.len()));
+    }
+
+    #[test]
+    fn lookup_budget_is_per_group_so_a_long_first_list_cannot_starve_the_second() {
+        // CodeRabbit on #45: with one merged cap over fd++w, 41 stale free/deal titles would
+        // consume the whole budget and a wishlist title (T41) would never be looked up. Each
+        // group keeps its own cap, like the two sequential passes did.
+        let week = super::PROTON_TTL_MS;
+        let cache: HashMap<String, super::ProtonEntry> = HashMap::new();
+        let fd: Vec<String> = (1..=41).map(|i| format!("T{i}")).collect();
+        let w: Vec<String> = vec!["T41".into(), "W1".into()];
+        let stale = super::proton_stale_groups(&cache, &[&fd, &w], week + 1, super::STEAM_MATCH_PER_POLL);
+        assert_eq!(stale.len(), 20 + 2, "{stale:?}");
+        assert_eq!(stale[..20], (1..=20).map(|i| format!("T{i}")).collect::<Vec<_>>());
+        assert!(stale.contains(&"T41".to_string()) && stale.contains(&"W1".to_string()));
+        // a key dispatched by the first group is not dispatched again for the second
+        let both: Vec<String> = vec!["T1".into()];
+        let stale = super::proton_stale_groups(&cache, &[&fd, &both], week + 1, super::STEAM_MATCH_PER_POLL);
+        assert_eq!(stale.iter().filter(|k| *k == "T1").count(), 1);
     }
 
     #[test]
