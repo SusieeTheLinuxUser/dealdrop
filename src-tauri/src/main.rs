@@ -819,12 +819,19 @@ async fn fresh_tokens(_app: &AppHandle, st: &AppState, t: Tokens, gog: bool) -> 
     Ok(n)
 }
 
+/// The stores map the wishlist price pass should use: the one shared with the hot-deals fetch,
+/// or a fresh request when that one failed (it comes back empty) — a transient store-list
+/// failure must not also block "cheaper elsewhere" store naming for this poll.
+async fn stores_for_prices(shared: HashMap<String, String>) -> HashMap<String, String> {
+    if shared.is_empty() { cheapshark_stores().await } else { shared }
+}
+
 /// Hot deals, plus the CheapShark stores map they were named with (the wishlist price pass
 /// reuses it instead of fetching the store list again). On a failed deals list the stores are
 /// still fetched, so "cheaper elsewhere" can keep naming stores.
 async fn hot_deals() -> (Vec<Deal>, String, Option<String>, HashMap<String, String>) {
     match cheapshark_deals_with_stores().await {
-        Ok((d, stores)) => (d, "CheapShark".into(), None, stores),
+        Ok((d, stores)) => (d, "CheapShark".into(), None, stores_for_prices(stores).await),
         Err(e) => (vec![], String::new(), Some(e), cheapshark_stores().await),
     }
 }
@@ -1566,6 +1573,14 @@ mod tests {
         assert_eq!(msg.chars().count(), "Epic sales: ".len() + 400);
         assert!(msg.ends_with('🎮'));
         assert!(msg.is_char_boundary(msg.len()));
+    }
+
+    #[tokio::test]
+    async fn a_nonempty_shared_store_list_is_reused_without_a_request() {
+        // CodeRabbit on #45: only an EMPTY shared map (the store-list request failed while the
+        // deals request succeeded) triggers a refetch for the wishlist price pass.
+        let m = HashMap::from([("1".to_string(), "Steam".to_string())]);
+        assert_eq!(super::stores_for_prices(m.clone()).await, m);
     }
 
     #[test]
