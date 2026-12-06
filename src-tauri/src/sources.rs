@@ -596,6 +596,9 @@ fn parse_steam_sales(body: &str) -> R<Vec<Deal>> {
         let regular = orig.captures(chunk)
             .and_then(|o| o[1].replace(',', "").parse().ok())
             .unwrap_or(if cut >= 100 { 0.0 } else { price / (1.0 - cut as f64 / 100.0) }); // 100% off: no base to divide
+        // A stale original below the final price (or a 100% row with a non-zero final) would
+        // invert the display ("Was $0.50, now $5.00, -50%"); parse_steam_items guards the same.
+        if regular < price || (cut == 100 && price > 0.005) { continue; }
         out.push(Deal {
             id: format!("steam-{id}"),
             title,
@@ -840,6 +843,7 @@ fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
         let regular = money(&p["price"]["baseMoney"]["amount"])?;
         let cut: u32 = p["price"]["discount"].as_str()?.trim_start_matches('-').trim_end_matches('%').parse().ok()?;
         if cut == 0 || cut > 100 { return None; }
+        if regular < price { return None; } // a base below the final price is a garbled row, not a discount
         Some(Deal {
             id: format!("gog-{}", s(&p["id"])?),
             title: s(&p["title"])?,
@@ -977,6 +981,7 @@ fn parse_cheapshark_deals(body: &str, stores: &HashMap<String, String>) -> R<Vec
     Ok(v.as_array().into_iter().flatten().filter_map(|d| {
         let id = s(&d["dealID"])?;
         let (price, regular) = (money(&d["salePrice"])?, money(&d["normalPrice"])?);
+        if price > regular { return None; } // savings and prices disagree: a garbled row, not a deal
         let rating = Some(f(&d["steamRatingPercent"]).round().clamp(0.0, 100.0) as u32).filter(|&r| r > 0 && f(&d["steamRatingCount"]) > 0.0);
         Some(Deal {
             url: format!("https://www.cheapshark.com/redirect?dealID={id}"),
@@ -2114,6 +2119,42 @@ pub(crate) mod unit {
         assert_eq!(v[0].regular, 1234.56);
         assert_eq!(v[1].regular, 10.0); // unparsable original: derived from the cut
         for d in &v { assert!(d.price.is_finite() && d.regular.is_finite() && d.regular >= d.price); }
+    }
+
+    #[test]
+    fn steam_sales_skip_rows_whose_original_is_below_the_final_price() {
+        // A stale/mismatched original price (or a 100% row with a non-zero final) must not
+        // invert the display; parse_steam_items guards the same, the HTML parser now too.
+        let html = r#"
+<a data-ds-appid="1"><span class="title">Inverted</span><div data-discount="50" data-price-final="500"><div class="discount_original_price">$0.50</div></div></a>
+<a data-ds-appid="2"><span class="title">Hundred Off Priced</span><div data-discount="100" data-price-final="500"><div class="discount_original_price">$10.00</div></div></a>
+<a data-ds-appid="3"><span class="title">Fine</span><div data-discount="50" data-price-final="500"><div class="discount_original_price">$10.00</div></div></a>
+<a data-ds-appid="4"><span class="title">Free</span><div data-discount="100" data-price-final="0"><div class="discount_original_price">$10.00</div></div></a>"#;
+        let v = super::parse_steam_sales(&search_body(html)).unwrap();
+        assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["steam-3", "steam-4"]);
+        assert_eq!((v[0].price, v[0].regular), (5.0, 10.0));
+        assert_eq!((v[1].price, v[1].regular), (0.0, 10.0)); // a real 100% off keeps its original as "was"
+    }
+
+    #[test]
+    fn gog_sales_skip_rows_whose_base_is_below_the_final_price() {
+        let row = |id: &str, fin: &str, base: &str, disc: &str| format!(
+            r#"{{"id":"{id}","title":"T{id}","storeLink":"https://www.gog.com/en/game/t{id}","price":{{"finalMoney":{{"amount":"{fin}"}},"baseMoney":{{"amount":"{base}"}},"discount":"{disc}"}}}}"#);
+        let body = format!(r#"{{"products":[{},{}]}}"#, row("1", "15.00", "10.00", "-33%"), row("2", "5.00", "10.00", "-50%"));
+        let v = super::parse_gog_sales(&body).unwrap();
+        assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["gog-2"]);
+    }
+
+    #[test]
+    fn cheapshark_skips_deals_pricier_than_their_normal_price() {
+        // savings says 33% off but the sale price is above the normal one: a garbled row
+        let body = r#"[
+            {"dealID":"bad","gameID":"1","title":"Bad","storeID":"1","salePrice":"15.00","normalPrice":"10.00","savings":"33"},
+            {"dealID":"ok","gameID":"2","title":"Ok","storeID":"1","salePrice":"5.00","normalPrice":"10.00","savings":"50"},
+            {"dealID":"flat","gameID":"3","title":"Flat","storeID":"1","salePrice":"10.00","normalPrice":"10.00","savings":"0"}
+        ]"#;
+        let v = super::parse_cheapshark_deals(body, &Default::default()).unwrap();
+        assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["ok", "flat"]);
     }
 
     #[test]
