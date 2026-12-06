@@ -617,34 +617,23 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let fd_ids: Vec<String> = frees().filter_map(|g| g.app_id.clone()).chain(deals_all().filter_map(|d| d.app_id.clone())).collect();
     let w_titles: Vec<String> = wishlist.iter().filter(|w| w.app_id.is_none()).map(|w| w.name.clone()).collect();
     let w_ids: Vec<String> = wishlist.iter().filter_map(|w| w.app_id.clone()).collect();
-    // A title or appid can sit in both the free/deal lists and the wishlist. The two lookup passes
-    // run concurrently, so neither would see the other's cache write and both would send the same
-    // request: each key is dispatched by exactly one pass (the other reads the merged result).
-    // The per-pass lookup caps are unchanged.
-    let fd_title_set: HashSet<&str> = fd_titles.iter().map(String::as_str).collect();
-    let w_titles_only: Vec<String> = w_titles.iter().filter(|t| !fd_title_set.contains(t.as_str())).cloned().collect();
-    let fd_id_set: HashSet<&str> = fd_ids.iter().map(String::as_str).collect();
-    let w_ids_only: Vec<String> = w_ids.iter().filter(|i| !fd_id_set.contains(i.as_str())).cloned().collect();
-    let (attach_res, fd_proton, w_proton) = tokio::join!(
+    // One merged lookup pass over both lists: a title or appid present in the free/deal lists AND
+    // the wishlist is dispatched once (two concurrent passes would both miss the cache and send
+    // the same request; two sequential ones are what made the poll slow). The caps above already
+    // hold the combined budget the two old sequential passes had.
+    let all_titles: Vec<String> = fd_titles.into_iter().chain(w_titles).collect();
+    let all_ids: Vec<String> = fd_ids.into_iter().chain(w_ids).collect();
+    let (attach_res, proton_res) = tokio::join!(
         attach_cheapest_in(&mut wishlist, cs_stores),
         async {
-            let ids = steam_matches(st, &fd_titles).await;
-            let all: Vec<String> = fd_ids.iter().cloned().chain(ids.values().cloned()).collect();
-            let tiers = proton_tiers(st, &all).await;
-            (ids, tiers)
-        },
-        async {
-            let ids = steam_matches(st, &w_titles_only).await;
-            let all: Vec<String> = w_ids_only.iter().cloned().chain(ids.values().cloned()).collect();
+            let ids = steam_matches(st, &all_titles).await;
+            let all: Vec<String> = all_ids.iter().cloned().chain(ids.values().cloned()).collect();
             let tiers = proton_tiers(st, &all).await;
             (ids, tiers)
         },
     );
-    let (fd_ids_map, mut tiers) = fd_proton;
-    let (w_ids_map, w_tiers) = w_proton;
-    tiers.extend(w_tiers);
-    let mut proton = Proton { tiers, ids: fd_ids_map };
-    proton.ids.extend(w_ids_map);
+    let (ids, tiers) = proton_res;
+    let proton = Proton { tiers, ids };
 
     match attach_res {
         Ok(unanswered) => carry_cheapest(&mut wishlist, &prev.wishlist, &unanswered),
@@ -690,11 +679,14 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
 const PROTON_TTL_MS: u64 = 7 * 86_400_000;
 /// A game not listed for this long is dropped from the cache.
 const PROTON_FORGET_MS: u64 = 30 * 86_400_000;
-/// Lookups per poll (4 at a time): a big wishlist fills in over a few polls instead of hammering ProtonDB.
-const PROTON_PER_POLL: usize = 60;
-/// Steam store searches per call (twice a poll): they share Steam's rate limit with the sales and wishlist
-/// fetches, so a big GOG/Epic wishlist is matched over a few polls instead.
-const STEAM_MATCH_PER_POLL: usize = 20;
+/// ProtonDB lookups per poll (4 at a time): a big wishlist fills in over a few polls instead of
+/// hammering ProtonDB. The free/deal and wishlist lists are matched in ONE merged pass, so this is
+/// twice the old per-pass cap (the two sequential passes together had the same budget).
+const PROTON_PER_POLL: usize = 60 * 2;
+/// Steam store searches per poll, likewise one merged pass over the free/deal and wishlist titles:
+/// they share Steam's rate limit with the sales and wishlist fetches, so a big GOG/Epic wishlist
+/// is matched over a few polls instead.
+const STEAM_MATCH_PER_POLL: usize = 20 * 2;
 
 /// Keys that need a lookup: missing from the cache or older than a week, at most `cap`.
 fn proton_stale(cache: &HashMap<String, ProtonEntry>, ids: &[String], now: u64, cap: usize) -> Vec<String> {
