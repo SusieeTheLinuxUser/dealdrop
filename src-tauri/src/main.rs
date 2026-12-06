@@ -454,8 +454,39 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let source_errors = Mutex::new(Vec::<String>::new());
     if let Some(why) = CONFIG_STUCK.get().cloned().or_else(|| st.save_error.lock().unwrap().clone()) { source_errors.lock().unwrap().push(failure("Settings aren't being saved", &why)); }
 
-    // 1. Steam major sale (always checked: it also drives the sale themes)
-    let live_sale = match detect_steam_sale().await {
+    // 1+2. Everything that needs no account, in parallel.
+    // Steam's featuredcategories body is fetched once and shared by the sale detection and the
+    // free-weekend list (that used to be two requests, one of them before this join).
+    // On failure keep the last good items from that source (matched by id prefix) instead of blanking them.
+    // Only a failed free-game source blocks the silent first seed. A sales or sale-detect
+    // error is not part of that baseline, so it must not hold off free-game notifications.
+    let fdc: tokio::sync::OnceCell<R<Value>> = tokio::sync::OnceCell::new();
+    let sale = async {
+        match fdc.get_or_init(featured_categories).await {
+            Ok(v) => Ok(sale_from_featured(v)),
+            Err(e) => Err(e.clone()),
+        }
+    };
+    let weekends = async {
+        match fdc.get_or_init(featured_categories).await {
+            Ok(v) => steam_free_weekends_in(v).await,
+            Err(e) => Err(e.clone()),
+        }
+    };
+    let free_failed = Mutex::new(false);
+    let log = |name: &str, r: R<Vec<Free>>, old: &[Free], prefix: &str| r.unwrap_or_else(|e| {
+        eprintln!("[{name}] {e}"); source_errors.lock().unwrap().push(failure(name, &e));
+        *free_failed.lock().unwrap() = true;
+        restore_by_prefix(old, prefix)
+    });
+    let loot = async { if settings.show_loot { Some(gamerpower_loot().await) } else { None } };
+    let (sale_res, ef, sf, sk, sw, gp, lt, ss, gs, es, hot) = tokio::join!(
+        sale, epic_free(), steam_free_featured(), steam_free_to_keep(), weekends, gamerpower(), loot,
+        steam_sales(), gog_sales(), stores::epic_sales(), hot_deals(),
+    );
+
+    // 1b. Steam major sale (always checked: it also drives the sale themes)
+    let live_sale = match sale_res {
         Ok((on, live)) => {
             if on {
                 // Keyed on the stable theme key: the banner's display text can change during one sale.
@@ -475,7 +506,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         Err(e) => { eprintln!("[sale-detect] {e}"); source_errors.lock().unwrap().push(failure("Steam sale detection", &e)); prev.live_sale.clone() }
     };
 
-    // 1b. Heads-up the day before a major sale (from the SALES calendar, once per sale).
+    // 1c. Heads-up the day before a major sale (from the SALES calendar, once per sale).
     // ponytail: UTC date, not the user's local one (std has no time zones), so it can fire a few hours early/late.
     if settings.notify_sale_soon {
         if let Some(sale) = sale_starting_tomorrow((now_ms() / 86_400_000) as i64) {
@@ -487,21 +518,6 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         }
     }
 
-    // 2. Everything that needs no account, in parallel
-    // On failure keep the last good items from that source (matched by id prefix) instead of blanking them.
-    // Only a failed free-game source blocks the silent first seed. A sales or sale-detect
-    // error is not part of that baseline, so it must not hold off free-game notifications.
-    let free_failed = Mutex::new(false);
-    let log = |name: &str, r: R<Vec<Free>>, old: &[Free], prefix: &str| r.unwrap_or_else(|e| {
-        eprintln!("[{name}] {e}"); source_errors.lock().unwrap().push(failure(name, &e));
-        *free_failed.lock().unwrap() = true;
-        restore_by_prefix(old, prefix)
-    });
-    let loot = async { if settings.show_loot { Some(gamerpower_loot().await) } else { None } };
-    let (ef, sf, sk, sw, gp, lt, ss, gs, es, hot) = tokio::join!(
-        epic_free(), steam_free_featured(), steam_free_to_keep(), steam_free_weekends(), gamerpower(), loot,
-        steam_sales(), gog_sales(), stores::epic_sales(), hot_deals(),
-    );
     // Not part of the first-poll seed (never notified), so a failure doesn't set free_failed.
     let free_loot = match lt {
         None => vec![],
@@ -524,7 +540,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         gog: deals_of("GOG sales", gs, &prev.sales.gog),
         epic: deals_of("Epic sales", es, &prev.sales.epic),
     };
-    let (mut deals, deals_source, deals_error) = hot;
+    let (mut deals, deals_source, deals_error, cs_stores) = hot;
     if deals_error.is_some() { deals = prev.deals.clone(); } else { carry_deal_lowest(&mut deals, &prev.deals); } // keep the last good hot deals
 
     let raw_free_games = [ef, sf, sk, gp].concat();
@@ -533,17 +549,106 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let free_weekends = dedupe_free(raw_free_weekends.clone());
     let free_loot = drop_listed_loot(free_loot, &free_games);
 
-    // Before the free-game alerts so they can name the tier; free games are looked up first.
-    // Games listed without a Steam appid (Epic, GOG, other stores) are matched by title first.
+    // 3. Wishlists. The three stores are independent, each a chain of requests: fetch them in
+    // parallel. Drop a store's rows when that sign-in changed during this poll:
+    // Ok(empty) so a failure cannot restore the previous account's wishlist.
+    let steam_fut = async {
+        let mut private = false;
+        let mut res = Ok(vec![]);
+        if let Some(id) = &steam_id {
+            res = steam_wishlist(id).await;
+            if st.read(|d| d.steam_id.as_deref() == Some(id.as_str())) && matches!(&res, Ok(v) if v.is_empty()) {
+                let p = steam_profile_private(id).await;
+                if st.read(|d| d.steam_id.as_deref() == Some(id.as_str())) { private = p; }
+            }
+            let still = st.read(|d| d.steam_id.as_deref() == Some(id.as_str()));
+            if !still { private = false; }
+            if !still { res = Ok(vec![]); }
+        }
+        (res, private)
+    };
+    let gog_fut = async {
+        let Some(t) = gog else { return Ok(vec![]) };
+        let started = t.refresh_token.clone();
+        match fresh_tokens(app, st, t, true).await {
+            Ok(t) if same_refresh(st, true, &t.refresh_token) => {
+                if t.avatar.is_none() {
+                    if let Some(a) = stores::gog_user(&t.access_token).await.3 {
+                        st.edit(|d| if let Some(g) = d.gog.as_mut() { if g.refresh_token == t.refresh_token { g.avatar = Some(a) } });
+                    }
+                }
+                let res = if same_refresh(st, true, &t.refresh_token) { stores::gog_wishlist(&t.access_token).await } else { Ok(vec![]) };
+                if same_refresh(st, true, &t.refresh_token) { res } else { Ok(vec![]) }
+            }
+            Ok(_) => Ok(vec![]),
+            Err(e) if same_refresh(st, true, &started) => Err(e),
+            Err(_) => Ok(vec![]),
+        }
+    };
+    let epic_fut = async {
+        let Some(t) = epic else { return Ok(vec![]) };
+        let started = t.refresh_token.clone();
+        match fresh_tokens(app, st, t, false).await {
+            Ok(t) if same_refresh(st, false, &t.refresh_token) => {
+                let res = stores::epic_wishlist(&t.access_token).await;
+                if same_refresh(st, false, &t.refresh_token) { res } else { Ok(vec![]) }
+            }
+            Ok(_) => Ok(vec![]),
+            Err(e) if same_refresh(st, false, &started) => Err(e),
+            Err(_) => Ok(vec![]),
+        }
+    };
+    let ((sres, spriv), gres, eres) = tokio::join!(steam_fut, gog_fut, epic_fut);
+    let mut wishlist_errors = HashMap::new();
+    let mut wishlist = vec![];
+    let wishlist_private = spriv;
+    wishlist.extend(keep_or_fail(sres, "steam", &prev, &mut wishlist_errors));
+    wishlist.extend(keep_or_fail(gres, "gog", &prev, &mut wishlist_errors));
+    wishlist.extend(keep_or_fail(eres, "epic", &prev, &mut wishlist_errors));
+
+    // 4. The wishlist price pass and the ProtonDB tiers / Steam title matches for everything listed
+    // are independent of each other, so they run together. The CheapShark stores map from the hot
+    // deals fetch is reused instead of fetching the same list again. Games listed without a Steam
+    // appid (Epic, GOG, other stores) are matched by title first.
     let frees = || free_games.iter().chain(&free_weekends).chain(&free_upcoming);
     let deals_all = || sales.steam.iter().chain(&sales.gog).chain(&sales.epic).chain(&deals);
-    let ids = steam_matches(st, frees().filter(|g| g.app_id.is_none()).map(|g| &g.title)
-        .chain(deals_all().filter(|d| d.app_id.is_none()).map(|d| &d.title))).await;
-    let tiers = proton_tiers(st, frees().filter_map(|g| g.app_id.as_ref())
-        .chain(deals_all().filter_map(|d| d.app_id.as_ref())).chain(ids.values())).await;
-    let mut proton = Proton { tiers, ids };
+    let fd_titles: Vec<String> = frees().filter(|g| g.app_id.is_none()).map(|g| g.title.clone())
+        .chain(deals_all().filter(|d| d.app_id.is_none()).map(|d| d.title.clone())).collect();
+    let fd_ids: Vec<String> = frees().filter_map(|g| g.app_id.clone()).chain(deals_all().filter_map(|d| d.app_id.clone())).collect();
+    let w_titles: Vec<String> = wishlist.iter().filter(|w| w.app_id.is_none()).map(|w| w.name.clone()).collect();
+    let w_ids: Vec<String> = wishlist.iter().filter_map(|w| w.app_id.clone()).collect();
+    let (attach_res, fd_proton, w_proton) = tokio::join!(
+        attach_cheapest_in(&mut wishlist, cs_stores),
+        async {
+            let ids = steam_matches(st, &fd_titles).await;
+            let all: Vec<String> = fd_ids.iter().cloned().chain(ids.values().cloned()).collect();
+            let tiers = proton_tiers(st, &all).await;
+            (ids, tiers)
+        },
+        async {
+            let ids = steam_matches(st, &w_titles).await;
+            let all: Vec<String> = w_ids.iter().cloned().chain(ids.values().cloned()).collect();
+            let tiers = proton_tiers(st, &all).await;
+            (ids, tiers)
+        },
+    );
+    let (fd_ids_map, mut tiers) = fd_proton;
+    let (w_ids_map, w_tiers) = w_proton;
+    tiers.extend(w_tiers);
+    let mut proton = Proton { tiers, ids: fd_ids_map };
+    proton.ids.extend(w_ids_map);
+
+    match attach_res {
+        Ok(unanswered) => carry_cheapest(&mut wishlist, &prev.wishlist, &unanswered),
+        Err(e) => {
+            eprintln!("[wishlist prices] {e}");
+            source_errors.lock().unwrap().extend(price_failure(&e, deals_error.as_deref()));
+            keep_prices(&mut wishlist, &prev.wishlist);
+        }
+    }
 
     // The very first poll on a fresh install only records what is free today; no notification burst.
+    // (After the tier lookups above, so the free-game alerts can name the tier.)
     let had_errors = *free_failed.lock().unwrap();
     match st.read(|d| should_prime(d.primed, d.seen_free_ids.is_empty(), had_errors)) {
         Prime::Notify { mark } => {
@@ -561,65 +666,6 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         Prime::Wait => {} // errors on the first poll: leave it unprimed so a later clean poll can seed
     }
 
-    // 3. Wishlists. Drop a store's rows when that sign-in changed during this poll:
-    // Ok(empty) so a failure cannot restore the previous account's wishlist.
-    let mut wishlist_errors = HashMap::new();
-    let mut wishlist = vec![];
-    let mut wishlist_private = false;
-    if let Some(id) = &steam_id {
-        let res = steam_wishlist(id).await;
-        if st.read(|d| d.steam_id.as_deref() == Some(id.as_str())) && matches!(&res, Ok(v) if v.is_empty()) {
-            let private = steam_profile_private(id).await;
-            if st.read(|d| d.steam_id.as_deref() == Some(id.as_str())) { wishlist_private = private; }
-        }
-        let still = st.read(|d| d.steam_id.as_deref() == Some(id.as_str()));
-        if !still { wishlist_private = false; }
-        let res = if still { res } else { Ok(vec![]) };
-        wishlist.extend(keep_or_fail(res, "steam", &prev, &mut wishlist_errors));
-    }
-    if let Some(t) = gog {
-        let started = t.refresh_token.clone();
-        let res = match fresh_tokens(app, st, t, true).await {
-            Ok(t) if same_refresh(st, true, &t.refresh_token) => {
-                if t.avatar.is_none() {
-                    if let Some(a) = stores::gog_user(&t.access_token).await.3 {
-                        st.edit(|d| if let Some(g) = d.gog.as_mut() { if g.refresh_token == t.refresh_token { g.avatar = Some(a) } });
-                    }
-                }
-                let res = if same_refresh(st, true, &t.refresh_token) { stores::gog_wishlist(&t.access_token).await } else { Ok(vec![]) };
-                if same_refresh(st, true, &t.refresh_token) { res } else { Ok(vec![]) }
-            }
-            Ok(_) => Ok(vec![]),
-            Err(e) if same_refresh(st, true, &started) => Err(e),
-            Err(_) => Ok(vec![]),
-        };
-        wishlist.extend(keep_or_fail(res, "gog", &prev, &mut wishlist_errors));
-    }
-    if let Some(t) = epic {
-        let started = t.refresh_token.clone();
-        let res = match fresh_tokens(app, st, t, false).await {
-            Ok(t) if same_refresh(st, false, &t.refresh_token) => {
-                let res = stores::epic_wishlist(&t.access_token).await;
-                if same_refresh(st, false, &t.refresh_token) { res } else { Ok(vec![]) }
-            }
-            Ok(_) => Ok(vec![]),
-            Err(e) if same_refresh(st, false, &started) => Err(e),
-            Err(_) => Ok(vec![]),
-        };
-        wishlist.extend(keep_or_fail(res, "epic", &prev, &mut wishlist_errors));
-    }
-
-    match attach_cheapest(&mut wishlist).await {
-        Ok(unanswered) => carry_cheapest(&mut wishlist, &prev.wishlist, &unanswered),
-        Err(e) => {
-            eprintln!("[wishlist prices] {e}");
-            source_errors.lock().unwrap().extend(price_failure(&e, deals_error.as_deref()));
-            keep_prices(&mut wishlist, &prev.wishlist);
-        }
-    }
-    let ids = steam_matches(st, wishlist.iter().filter(|w| w.app_id.is_none()).map(|w| &w.name)).await;
-    proton.tiers.extend(proton_tiers(st, wishlist.iter().filter_map(|w| w.app_id.as_ref()).chain(ids.values())).await);
-    proton.ids.extend(ids);
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
     if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &proton); }
@@ -687,20 +733,20 @@ async fn proton_cached<F: std::future::Future<Output = R<Option<String>>>>(
 /// Steam appid → ProtonDB tier for `ids` from the cache, first looking up the missing and week-old ones.
 /// Linux only: the tier says how a game runs through Proton, which means nothing on Windows/macOS.
 /// A failed lookup keeps the old entry and is retried next poll; it's not worth an error box.
-async fn proton_tiers<'a>(st: &AppState, ids: impl IntoIterator<Item = &'a String>) -> HashMap<String, String> {
+async fn proton_tiers(st: &AppState, ids: &[String]) -> HashMap<String, String> {
     if !cfg!(target_os = "linux") { return HashMap::new(); }
     let mut uniq = HashSet::new();
-    let ids: Vec<String> = ids.into_iter().filter(|id| uniq.insert(*id)).cloned().collect();
+    let ids: Vec<String> = ids.iter().filter(|id| uniq.insert(*id)).cloned().collect();
     proton_cached(st, &ids, PROTON_PER_POLL, |d| &d.proton, |d| &mut d.proton, |id| async move { protondb_tier(&id).await }).await
 }
 
 /// Listed title → Steam appid for games listed without one (Epic, GOG, other stores), matched by
 /// title (`steam_appid_for_title`, only a confident match) and cached by `norm_title` in `Db.steam_ids`
 /// like the tiers. Linux only, like the tiers it feeds.
-async fn steam_matches<'a>(st: &AppState, titles: impl IntoIterator<Item = &'a String>) -> HashMap<String, String> {
+async fn steam_matches(st: &AppState, titles: &[String]) -> HashMap<String, String> {
     if !cfg!(target_os = "linux") { return HashMap::new(); }
     let mut uniq = HashSet::new();
-    let titles: Vec<&String> = titles.into_iter().filter(|t| uniq.insert(*t)).collect();
+    let titles: Vec<&String> = titles.iter().filter(|t| uniq.insert(*t)).collect();
     let keys: Vec<String> = titles.iter().map(|t| norm_title(t)).filter(|k| !k.is_empty()).collect();
     let ids = proton_cached(st, &keys, STEAM_MATCH_PER_POLL, |d| &d.steam_ids, |d| &mut d.steam_ids, |k| async move { steam_appid_for_title(&k).await }).await;
     titles.into_iter().filter_map(|t| Some((t.clone(), ids.get(&norm_title(t))?.clone()))).collect()
@@ -748,10 +794,13 @@ async fn fresh_tokens(_app: &AppHandle, st: &AppState, t: Tokens, gog: bool) -> 
     Ok(n)
 }
 
-async fn hot_deals() -> (Vec<Deal>, String, Option<String>) {
-    match cheapshark_deals().await {
-        Ok(d) => (d, "CheapShark".into(), None),
-        Err(e) => (vec![], String::new(), Some(e)),
+/// Hot deals, plus the CheapShark stores map they were named with (the wishlist price pass
+/// reuses it instead of fetching the store list again). On a failed deals list the stores are
+/// still fetched, so "cheaper elsewhere" can keep naming stores.
+async fn hot_deals() -> (Vec<Deal>, String, Option<String>, HashMap<String, String>) {
+    match cheapshark_deals_with_stores().await {
+        Ok((d, stores)) => (d, "CheapShark".into(), None, stores),
+        Err(e) => (vec![], String::new(), Some(e), cheapshark_stores().await),
     }
 }
 
@@ -1101,11 +1150,15 @@ fn open_url(app: AppHandle, url: String) -> bool {
 #[tauri::command]
 fn launchers(st: State<AppState>) -> HashMap<&'static str, launchers::StoreLaunchers> {
     let (gog, epic) = st.read(|d| (d.settings.launcher_gog.clone(), d.settings.launcher_epic.clone()));
-    HashMap::from([
-        ("steam", launchers::resolve("steam", "auto")),
-        ("epic", launchers::resolve("epic", &epic)),
-        ("gog", launchers::resolve("gog", &gog)),
-    ])
+    // Each resolve spawns a scheme-detection subprocess; run the three in parallel so the
+    // command (on the main thread, at startup and on every manual refresh) waits once, not three times.
+    let (steam, epic_r, gog_r) = std::thread::scope(|s| {
+        let a = s.spawn(|| launchers::resolve("steam", "auto"));
+        let b = s.spawn(|| launchers::resolve("epic", &epic));
+        let c = s.spawn(|| launchers::resolve("gog", &gog));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    HashMap::from([("steam", steam), ("epic", epic_r), ("gog", gog_r)])
 }
 
 /// Open a store page in the preferred installed launcher, falling back to the browser.

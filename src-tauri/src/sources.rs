@@ -310,19 +310,26 @@ pub struct SteamItem {
 /// Steam store itself uses; no key needed). Artwork comes from the asset
 /// manifest because newer apps no longer have the legacy /apps/{id}/header.jpg.
 pub async fn steam_items(ids: &[String]) -> R<HashMap<String, SteamItem>> {
-    let mut out = HashMap::new();
-    for chunk in ids.chunks(100) {
+    use futures::StreamExt;
+    // Chunks of 100, 4 at a time: a big wishlist fills in over a few request rounds instead of
+    // one request per round (each round's latency used to add up serially).
+    let urls: Vec<String> = ids.chunks(100).map(|chunk| {
         let input = json!({
             "ids": chunk.iter().filter_map(|i| i.parse::<u64>().ok()).map(|a| json!({"appid": a})).collect::<Vec<_>>(),
             "context": {"language": "english", "country_code": "US"},
             "data_request": {"include_basic_info": true, "include_assets": true},
         });
-        let url = format!(
+        format!(
             "https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={}",
             urlenc(&input.to_string())
-        );
-        out.extend(parse_steam_items(&get_json(&url).await?));
-    }
+        )
+    }).collect();
+    let results = futures::stream::iter(urls)
+        .map(|url| async move { get_json(&url).await })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>().await;
+    let mut out = HashMap::new();
+    for r in results { out.extend(parse_steam_items(&r?)); } // the first failed chunk fails the call, as before
     Ok(out)
 }
 
@@ -356,7 +363,7 @@ fn urlenc(t: &str) -> String {
     url::form_urlencoded::byte_serialize(t.as_bytes()).collect()
 }
 
-async fn featured_categories() -> R<Value> {
+pub async fn featured_categories() -> R<Value> {
     get_json("https://store.steampowered.com/api/featuredcategories/?cc=us&l=en").await
 }
 
@@ -406,12 +413,9 @@ fn read_steam_sale(body: &str) -> Option<(bool, Option<LiveSale>)> {
     Some(steam_sale_from(&fdc))
 }
 
-/// A seasonal sale that is live right now, if the store is advertising one.
-/// Returns (generic "sale is on" flag, themed sale if recognised).
-pub async fn detect_steam_sale() -> R<(bool, Option<LiveSale>)> {
-    let fdc = featured_categories().await?;
-    Ok(steam_sale_from(&fdc))
-}
+/// `(sale is on, themed sale)` from a featuredcategories body already fetched this poll, so the
+/// sale detection and the free-weekend list share that one request.
+pub fn sale_from_featured(fdc: &Value) -> (bool, Option<LiveSale>) { steam_sale_from(fdc) }
 
 pub async fn steam_free_featured() -> R<Vec<Free>> {
     Ok(parse_steam_featured(&get_json("https://store.steampowered.com/api/featured/?cc=us&l=en").await?))
@@ -439,7 +443,12 @@ fn parse_steam_featured(v: &Value) -> Vec<Free> {
 }
 
 pub async fn steam_free_weekends() -> R<Vec<Free>> {
-    let ids = steam_free_weekend_ids(&featured_categories().await?);
+    steam_free_weekends_in(&featured_categories().await?).await
+}
+
+/// Free weekends from a featuredcategories body fetched this poll (shared with sale detection).
+pub async fn steam_free_weekends_in(fdc: &Value) -> R<Vec<Free>> {
+    let ids = steam_free_weekend_ids(fdc);
     let names = if ids.is_empty() { HashMap::new() } else { steam_items(&ids).await.unwrap_or_default() };
     Ok(ids.into_iter().map(|id| Free {
         id: format!("steam-fw-{id}"),
@@ -488,25 +497,27 @@ pub async fn steam_free_to_keep() -> R<Vec<Free>> {
     let search = get_text("https://store.steampowered.com/search/results/?query&start=0&count=50&specials=1&maxprice=free&infinite=1&cc=us&l=en&json=1").await?;
     let mut out = parse_steam_free_to_keep(&search)?;
     // Search HTML has no app type. Label DLC; a failed or skipped lookup leaves the name as it was.
-    // These calls are sequential inside the poll's join, and each may use the full 8s timeout,
-    // so the labeling pass stops after 12s total (an unlabeled row is the existing fallback).
+    // The lookups run 4 at a time and each may use the full 8s timeout, so the labeling pass
+    // stops after 12s total (an unlabeled row is the existing fallback).
     let budget_at = tokio::time::Instant::now() + Duration::from_secs(12);
-    let mut lookups = 0;
-    for item in &mut out {
+    let ids: Vec<String> = out.iter().filter_map(|i| i.app_id.clone()).take(12).collect();
+    use futures::StreamExt;
+    let labeled: Vec<(String, bool)> = futures::stream::iter(ids).map(|app_id| async move {
         let left = budget_at.saturating_duration_since(tokio::time::Instant::now());
-        if lookups >= 12 || left < Duration::from_millis(200) {
-            break;
-        }
-        let Some(app_id) = item.app_id.clone() else { continue };
-        lookups += 1;
+        if left < Duration::from_millis(200) { return (app_id, false) }
         let url = format!(
             "https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic&cc=us&l=en"
         );
         let per = left.min(Duration::from_secs(8));
-        let Ok(res) = send(client().get(&url).timeout(per)).await else { continue };
-        let Ok(Ok(body)) = tokio::time::timeout(per, res.text()).await else { continue };
-        if appdetails_is_dlc(&body) == Some(true) {
-            item.title.push_str(" (DLC)");
+        let Ok(res) = send(client().get(&url).timeout(per)).await else { return (app_id, false) };
+        let Ok(Ok(body)) = tokio::time::timeout(per, res.text()).await else { return (app_id, false) };
+        (app_id, appdetails_is_dlc(&body) == Some(true))
+    }).buffer_unordered(4).collect().await;
+    for (app_id, is_dlc) in labeled {
+        if is_dlc {
+            if let Some(item) = out.iter_mut().find(|i| i.app_id.as_deref() == Some(app_id.as_str())) {
+                item.title.push_str(" (DLC)");
+            }
         }
     }
     Ok(out)
@@ -920,7 +931,7 @@ async fn cheapshark_json(url: &str) -> R<Value> {
 
 // ─── Hot deals: CheapShark ────────────────────────────────────────────────────
 
-async fn cheapshark_stores() -> HashMap<String, String> {
+pub async fn cheapshark_stores() -> HashMap<String, String> {
     let Ok(v) = cheapshark_json("https://www.cheapshark.com/api/1.0/stores").await else { return HashMap::new() };
     parse_cheapshark_stores(&v)
 }
@@ -932,7 +943,11 @@ fn parse_cheapshark_stores(v: &Value) -> HashMap<String, String> {
 }
 
 /// No key needed: CheapShark aggregates ~30 stores and sorts by savings.
-pub async fn cheapshark_deals() -> R<Vec<Deal>> {
+pub async fn cheapshark_deals() -> R<Vec<Deal>> { Ok(cheapshark_deals_with_stores().await?.0) }
+
+/// Hot deals plus the stores map they were named with, so a poll that also prices the
+/// wishlist doesn't fetch CheapShark's store list a second time.
+pub async fn cheapshark_deals_with_stores() -> R<(Vec<Deal>, HashMap<String, String>)> {
     let (stores, body) = futures::join!(
         cheapshark_stores(),
         cheapshark_get("https://www.cheapshark.com/api/1.0/deals?sortBy=Savings&onSale=1&pageSize=60&lowerPrice=1&metacritic=60&steamRating=70")
@@ -944,7 +959,7 @@ pub async fn cheapshark_deals() -> R<Vec<Deal>> {
     for deal in &mut deals {
         deal.lowest = game_by_deal.get(&deal.id).and_then(|id| lowest.get(id)).copied();
     }
-    Ok(deals)
+    Ok((deals, stores))
 }
 
 /// gameID → all-time low, and dealID → storeID of each game's current deals; 25 ids per request,
@@ -1006,8 +1021,8 @@ fn parse_cheapshark_deals(body: &str, stores: &HashMap<String, String>) -> R<Vec
 /// CheapShark batches Steam appids; GOG/Epic items are matched by exact title.
 /// Err (once, not per batch) when CheapShark rate-limited us, so the poll keeps the last good prices.
 /// Ok holds the items CheapShark gave no answer for (failed request, past the lookup cap, unknown store).
-pub async fn attach_cheapest(items: &mut [WishItem]) -> R<Vec<usize>> {
-    let stores = cheapshark_stores().await;
+/// `stores` is the CheapShark store list, fetched once per poll (hot deals fetched it too).
+pub async fn attach_cheapest_in(items: &mut [WishItem], stores: HashMap<String, String>) -> R<Vec<usize>> {
     let mut found: Vec<GameMatch> = vec![];
     let mut answered = vec![false; items.len()];
 
@@ -1226,7 +1241,7 @@ mod live {
         // STEAM_ID=7656... cargo test wishlist_cheapest_live -- --ignored --nocapture
         let id = std::env::var("STEAM_ID").expect("set STEAM_ID");
         let mut w = steam_wishlist(&id).await.unwrap();
-        attach_cheapest(&mut w).await.unwrap();
+        attach_cheapest_in(&mut w, cheapshark_stores().await).await.unwrap();
         let n = w.iter().filter(|i| i.cheapest.is_some()).count();
         println!("{} items, {} have a cheaper non-Steam offer, {} have a lowest-ever price", w.len(), n, w.iter().filter(|i| i.lowest.is_some()).count());
         for i in w.iter().filter(|i| i.cheapest.is_some()).take(5) {
@@ -1237,7 +1252,7 @@ mod live {
         // Priced far above any real offer, so CheapShark must name a cheaper store from the batched games?ids= lookup
         let price = Some(Price { fin: 999.0, currency: Some("USD".into()), ..Default::default() });
         let mut w = vec![WishItem { app_id: Some("620".into()), name: "Portal 2".into(), price_info: price, ..Default::default() }];
-        let unanswered = attach_cheapest(&mut w).await.unwrap();
+        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await).await.unwrap();
         println!("{:?}", w[0].cheapest);
         assert!(unanswered.is_empty());
         let c = w[0].cheapest.as_ref().expect("a cheaper store");

@@ -215,16 +215,26 @@ pub async fn gog_wishlist(access: &str) -> R<Vec<WishItem>> {
     let (_, country, currency, _) = parse_gog_user(&send_auth("https://embed.gog.com/userData.json", access).await?);
 
     let mut out = vec![];
-    for chunk in ids.chunks(50) {
+    // Chunks of 50, 4 at a time: a long wishlist's product/price rounds overlap instead of
+    // each round's latency adding up serially. A failed chunk fails the wishlist, as before.
+    use futures::StreamExt;
+    let chunks: Vec<Vec<String>> = ids.chunks(50).map(|c| c.to_vec()).collect();
+    let results = futures::stream::iter(chunks).map(|chunk| {
+        let (country, currency) = (country.clone(), currency.clone());
+        async move {
         let list = chunk.join(",");
         let info_url = format!("https://api.gog.com/products?ids={list}");
         let price_url = format!("https://api.gog.com/products/prices?ids={list}&countryCode={country}&currency={currency}");
         let (info, prices) = futures::join!(get_json(&info_url), get_json(&price_url));
         // A failed prices call fails the wishlist like a failed products call: priceless rows would
         // silently disable price targets and replace the last good rows.
-        let (info, prices) = (info?, prices?);
-        out.extend(parse_gog_wishlist_products(&info, &prices));
-    }
+        match (info, prices) {
+            (Ok(info), Ok(prices)) => Ok(parse_gog_wishlist_products(&info, &prices)),
+            (info, prices) => Err(info.err().or(prices.err()).unwrap_or_else(|| "GOG products request failed".into())),
+        }
+        }
+    }).buffer_unordered(4).collect::<Vec<R<Vec<WishItem>>>>().await;
+    for r in results { out.extend(r?); }
     Ok(out)
 }
 
