@@ -519,7 +519,8 @@ fn parse_steam_free_to_keep(body: &str) -> R<Vec<Free>> {
     static FINAL: OnceLock<Regex> = OnceLock::new();
     static ORIG: OnceLock<Regex> = OnceLock::new();
     static CAPSULE: OnceLock<Regex> = OnceLock::new();
-    let row = re(r#"data-ds-appid="(\d+)""#, &ROW);
+    // A row can list several appids ("200,300"): it still starts its own chunk, with the first id.
+    let row = re(r#"data-ds-appid="(\d+)[",]"#, &ROW);
     let title = re(r#"<span class="title">([^<]*)</span>"#, &TITLE);
     let disc = re(r#"data-discount="(\d+)""#, &DISC);
     let fin = re(r#"data-price-final="(\d+)""#, &FINAL);
@@ -572,7 +573,8 @@ fn parse_steam_sales(body: &str) -> R<Vec<Deal>> {
     static FINAL: OnceLock<Regex> = OnceLock::new();
     static ORIG: OnceLock<Regex> = OnceLock::new();
     static CAPSULE: OnceLock<Regex> = OnceLock::new();
-    let row = re(r#"data-ds-appid="(\d+)""#, &ROW);
+    // A row can list several appids ("200,300"): it still starts its own chunk, with the first id.
+    let row = re(r#"data-ds-appid="(\d+)[",]"#, &ROW);
     let title = re(r#"<span class="title">([^<]*)</span>"#, &TITLE);
     let disc = re(r#"data-discount="(\d+)""#, &DISC);
     let fin = re(r#"data-price-final="(\d+)""#, &FINAL);
@@ -2155,6 +2157,27 @@ pub(crate) mod unit {
         ]"#;
         let v = super::parse_cheapshark_deals(body, &Default::default()).unwrap();
         assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["ok", "flat"]);
+    }
+
+    #[test]
+    fn steam_rows_with_a_comma_separated_appid_list_chunk_on_their_own() {
+        // A row can list several appids ("200,300"); it must start its own chunk with its own
+        // price block, and use the first id. Before, it joined the preceding row's chunk: the
+        // preceding row could inherit its original price and be dropped, and it produced no deal.
+        let html = r#"
+<a data-ds-appid="1"><span class="title">First</span><div data-discount="50" data-price-final="500"></div></a>
+<a data-ds-appid="200,300"><span class="title">Bundle</span><div data-discount="30" data-price-final="700"><div class="discount_original_price">$10.00</div></div></a>"#;
+        let v = super::parse_steam_sales(&search_body(html)).unwrap();
+        assert_eq!(v.iter().map(|d| (d.id.as_str(), d.title.as_str(), d.price, d.regular)).collect::<Vec<_>>(),
+            [("steam-1", "First", 5.0, 10.0), ("steam-200", "Bundle", 7.0, 10.0)]);
+        // same for the free-to-keep parser
+        let ftk_html = r#"<a data-ds-appid="9"><span class="title">Freebie</span><div data-price-final="0" data-discount="100"><div class="discount_original_price">$9.99</div></div></a>
+<a data-ds-appid="200,300"><span class="title">Bundle Free</span><div data-price-final="0" data-discount="100"><div class="discount_original_price">$9.99</div></div></a>"#;
+        let v = super::parse_steam_free_to_keep(&search_body(ftk_html)).unwrap();
+        assert_eq!(v.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-ftk-9", "steam-ftk-200"]);
+        // a non-numeric suffix is not an id list
+        let odd = r#"<a data-ds-appid="5abc"><span class="title">Odd</span><div data-discount="50" data-price-final="500"><div class="discount_original_price">$10.00</div></div></a>"#;
+        assert!(super::parse_steam_sales(&search_body(odd)).unwrap().is_empty());
     }
 
     #[test]
