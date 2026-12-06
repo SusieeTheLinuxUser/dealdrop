@@ -617,6 +617,14 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let fd_ids: Vec<String> = frees().filter_map(|g| g.app_id.clone()).chain(deals_all().filter_map(|d| d.app_id.clone())).collect();
     let w_titles: Vec<String> = wishlist.iter().filter(|w| w.app_id.is_none()).map(|w| w.name.clone()).collect();
     let w_ids: Vec<String> = wishlist.iter().filter_map(|w| w.app_id.clone()).collect();
+    // A title or appid can sit in both the free/deal lists and the wishlist. The two lookup passes
+    // run concurrently, so neither would see the other's cache write and both would send the same
+    // request: each key is dispatched by exactly one pass (the other reads the merged result).
+    // The per-pass lookup caps are unchanged.
+    let fd_title_set: HashSet<&str> = fd_titles.iter().map(String::as_str).collect();
+    let w_titles_only: Vec<String> = w_titles.iter().filter(|t| !fd_title_set.contains(t.as_str())).cloned().collect();
+    let fd_id_set: HashSet<&str> = fd_ids.iter().map(String::as_str).collect();
+    let w_ids_only: Vec<String> = w_ids.iter().filter(|i| !fd_id_set.contains(i.as_str())).cloned().collect();
     let (attach_res, fd_proton, w_proton) = tokio::join!(
         attach_cheapest_in(&mut wishlist, cs_stores),
         async {
@@ -626,8 +634,8 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
             (ids, tiers)
         },
         async {
-            let ids = steam_matches(st, &w_titles).await;
-            let all: Vec<String> = w_ids.iter().cloned().chain(ids.values().cloned()).collect();
+            let ids = steam_matches(st, &w_titles_only).await;
+            let all: Vec<String> = w_ids_only.iter().cloned().chain(ids.values().cloned()).collect();
             let tiers = proton_tiers(st, &all).await;
             (ids, tiers)
         },
