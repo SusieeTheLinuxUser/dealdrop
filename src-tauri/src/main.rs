@@ -626,10 +626,12 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         attach_cheapest_in(&mut wishlist, cs_stores),
         async {
             let ids = steam_matches(st, &[&fd_titles, &w_titles]).await;
+            // `ids` is keyed by the ORIGINAL title (that's what steamIds / Proton::tier read),
+            // so look the titles up as they are, not normalized.
             let fd_all: Vec<String> = fd_ids.iter().cloned()
-                .chain(fd_titles.iter().filter_map(|t| ids.get(&norm_title(t)).cloned())).collect();
+                .chain(fd_titles.iter().filter_map(|t| ids.get(t).cloned())).collect();
             let w_all: Vec<String> = w_ids.iter().cloned()
-                .chain(w_titles.iter().filter_map(|t| ids.get(&norm_title(t)).cloned())).collect();
+                .chain(w_titles.iter().filter_map(|t| ids.get(t).cloned())).collect();
             let tiers = proton_tiers(st, &[&fd_all, &w_all]).await;
             (ids, tiers)
         },
@@ -753,6 +755,14 @@ async fn proton_tiers(st: &AppState, id_groups: &[&[String]]) -> HashMap<String,
     proton_cached_groups(st, id_groups, PROTON_PER_POLL, |d| &d.proton, |d| &mut d.proton, |id| async move { protondb_tier(&id).await }).await
 }
 
+/// The `steam_matches` result: keyed by the ORIGINAL title (that is what `Db.steam_ids`, the
+/// snapshot's `steamIds` and `Proton::tier` all read), with the appid found under the
+/// normalised key. Looking the result up by `norm_title(t)` instead would miss any title whose
+/// normalisation changes it ("Hades™").
+fn title_match_map(titles: &[&String], ids_by_key: &HashMap<String, String>) -> HashMap<String, String> {
+    titles.iter().filter_map(|t| Some(((*t).clone(), ids_by_key.get(&norm_title(t))?.clone()))).collect()
+}
+
 /// Listed title → Steam appid for the `title_groups` (games listed without one: Epic, GOG, other
 /// stores), matched by title (`steam_appid_for_title`, only a confident match) and cached by
 /// `norm_title` in `Db.steam_ids` like the tiers. Linux only, like the tiers it feeds.
@@ -764,7 +774,7 @@ async fn steam_matches(st: &AppState, title_groups: &[&[String]]) -> HashMap<Str
         .map(|g| g.iter().map(|t| norm_title(t)).filter(|k| !k.is_empty()).collect()).collect();
     let key_refs: Vec<&[String]> = key_groups.iter().map(|g| g.as_slice()).collect();
     let ids = proton_cached_groups(st, &key_refs, STEAM_MATCH_PER_POLL, |d| &d.steam_ids, |d| &mut d.steam_ids, |k| async move { steam_appid_for_title(&k).await }).await;
-    titles.into_iter().filter_map(|t| Some((t.clone(), ids.get(&norm_title(t))?.clone()))).collect()
+    title_match_map(&titles, &ids)
 }
 
 /// What the 🐧 tags need: Steam appid → tier, and listed title → matched appid for games without one.
@@ -1556,6 +1566,19 @@ mod tests {
         assert_eq!(msg.chars().count(), "Epic sales: ".len() + 400);
         assert!(msg.ends_with('🎮'));
         assert!(msg.is_char_boundary(msg.len()));
+    }
+
+    #[test]
+    fn title_matches_are_keyed_by_the_original_title() {
+        // Macroscope on #45: steam_matches' result is keyed by the original title (the UI's
+        // steamIds and Proton::tier read it that way); the cache/lookup keys are normalized.
+        // A caller looking the result up by norm_title(t) would lose "Hades™"'s match.
+        let ids_by_key = HashMap::from([("hades".to_string(), "1145360".to_string())]);
+        let titles = vec!["Hades™".to_string(), "Hades".to_string()];
+        let refs: Vec<&String> = titles.iter().collect();
+        let m = super::title_match_map(&refs, &ids_by_key);
+        assert_eq!(m, HashMap::from([("Hades™".to_string(), "1145360".to_string()), ("Hades".to_string(), "1145360".to_string())]));
+        assert!(m.get(&super::norm_title("Hades™")).is_none() || super::norm_title("Hades™") == "Hades™");
     }
 
     #[test]
