@@ -324,12 +324,12 @@ pub async fn steam_items(ids: &[String]) -> R<HashMap<String, SteamItem>> {
             urlenc(&input.to_string())
         )
     }).collect();
-    let results = futures::stream::iter(urls)
+    let mut results = futures::stream::iter(urls)
         .map(|url| async move { get_json(&url).await })
-        .buffer_unordered(4)
-        .collect::<Vec<_>>().await;
+        .buffered(4); // chunk order, 4 at a time
     let mut out = HashMap::new();
-    for r in results { out.extend(parse_steam_items(&r?)); } // the first failed chunk fails the call, as before
+    // The first failed chunk fails the call at once, dropping the chunks still in flight.
+    while let Some(r) = results.next().await { out.extend(parse_steam_items(&r?)); }
     Ok(out)
 }
 

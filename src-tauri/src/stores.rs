@@ -214,27 +214,28 @@ pub async fn gog_wishlist(access: &str) -> R<Vec<WishItem>> {
     // re-price everything in US/USD: that would pass the USD-only checks on cheapest offers and targets.
     let (_, country, currency, _) = parse_gog_user(&send_auth("https://embed.gog.com/userData.json", access).await?);
 
-    let mut out = vec![];
     // Chunks of 50, 4 at a time: a long wishlist's product/price rounds overlap instead of
     // each round's latency adding up serially. A failed chunk fails the wishlist, as before.
     use futures::StreamExt;
     let chunks: Vec<Vec<String>> = ids.chunks(50).map(|c| c.to_vec()).collect();
-    let results = futures::stream::iter(chunks).map(|chunk| {
+    let mut results = futures::stream::iter(chunks).map(|chunk| {
         let (country, currency) = (country.clone(), currency.clone());
         async move {
-        let list = chunk.join(",");
-        let info_url = format!("https://api.gog.com/products?ids={list}");
-        let price_url = format!("https://api.gog.com/products/prices?ids={list}&countryCode={country}&currency={currency}");
-        let (info, prices) = futures::join!(get_json(&info_url), get_json(&price_url));
-        // A failed prices call fails the wishlist like a failed products call: priceless rows would
-        // silently disable price targets and replace the last good rows.
-        match (info, prices) {
-            (Ok(info), Ok(prices)) => Ok(parse_gog_wishlist_products(&info, &prices)),
-            (info, prices) => Err(info.err().or(prices.err()).unwrap_or_else(|| "GOG products request failed".into())),
+            let list = chunk.join(",");
+            let info_url = format!("https://api.gog.com/products?ids={list}");
+            let price_url = format!("https://api.gog.com/products/prices?ids={list}&countryCode={country}&currency={currency}");
+            let (info, prices) = futures::join!(get_json(&info_url), get_json(&price_url));
+            // A failed prices call fails the wishlist like a failed products call: priceless rows would
+            // silently disable price targets and replace the last good rows.
+            match (info, prices) {
+                (Ok(info), Ok(prices)) => Ok(parse_gog_wishlist_products(&info, &prices)),
+                (info, prices) => Err(info.err().or(prices.err()).unwrap_or_else(|| "GOG products request failed".into())),
+            }
         }
-        }
-    }).buffer_unordered(4).collect::<Vec<R<Vec<WishItem>>>>().await;
-    for r in results { out.extend(r?); }
+    }).buffered(4); // chunk order kept (the wishlist's row order is chunk order), 4 at a time
+    let mut out: Vec<WishItem> = vec![];
+    // The first failed chunk fails the wishlist at once, dropping the chunks still in flight.
+    while let Some(r) = results.next().await { out.extend(r?); }
     Ok(out)
 }
 
