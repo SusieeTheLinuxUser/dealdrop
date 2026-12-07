@@ -88,7 +88,9 @@ assert.equal(JSON.stringify(h.toggleClaimed(['a', 'b'], 'a')), '["b"]')
 const freeGame = (id, title, type = 'free') => ({ id, title, type })
 assert.equal(h.claimKey(freeGame('epic-1', 'Hades!')), h.claimKey(freeGame('gp-9', 'hades')))
 assert.equal(h.claimKey(freeGame('epic-1', 'Hades!')), 'free:hades')
-assert.equal(h.claimKey(freeGame('x', '★★★')), 'free:★★★') // no alphanumeric chars: whitespace-tidy fallback
+// combining vowel signs are Unicode Alphabetic (like the backend's is_alphanumeric), so distinct titles stay distinct
+assert.notEqual(h.claimKey(freeGame('a', 'कल')), h.claimKey(freeGame('b', 'काल')))
+assert.equal(h.claimKey(freeGame('x', '★★★')), 'free:★★★') // no alphabetic/numeric chars: whitespace-tidy fallback
 assert.equal(h.claimKey({ id: 'w1', title: 'Weekend Game', type: 'weekend' }), 'weekend:weekendgame')
 assert.equal(JSON.stringify(h.pruneClaimed(['gone'], [freeGame('a', 'A'), freeGame('b', 'B')])), '[]')
 // an old claim stored as a raw source id migrates to the key of the game that id belongs to
