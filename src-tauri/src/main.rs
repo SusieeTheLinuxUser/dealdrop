@@ -386,8 +386,9 @@ fn answered_rows(items: &[WishItem], errors: &HashMap<String, String>) -> Vec<Wi
 
 /// CheapShark was unavailable: keep each item's last cheaper offer (if still cheaper) and lowest-ever price.
 fn keep_prices(items: &mut [WishItem], prev: &[WishItem]) {
+    let old: HashMap<(&str, &str), &WishItem> = prev.iter().map(|p| ((p.store.as_str(), p.id.as_str()), p)).collect();
     for w in items {
-        let Some(p) = prev.iter().find(|p| p.store == w.store && p.id == w.id) else { continue };
+        let Some(&p) = old.get(&(w.store.as_str(), w.id.as_str())) else { continue };
         let fin = w.price_info.as_ref().map(|x| x.fin);
         w.cheapest = p.cheapest.clone().filter(|c| fin.is_some_and(|fin| c.price + 0.005 < fin));
         w.lowest = p.lowest;
@@ -402,9 +403,11 @@ fn keep_prices(items: &mut [WishItem], prev: &[WishItem]) {
 /// ponytail: an item that stays past the cap keeps an offer that may have ended, until its own price
 /// changes; rotate the lookups if that shows up.
 fn carry_cheapest(items: &mut [WishItem], prev: &[WishItem], unanswered: &[usize]) {
+    let old: HashMap<(&str, &str), &WishItem> = prev.iter().map(|p| ((p.store.as_str(), p.id.as_str()), p)).collect();
+    let unanswered: HashSet<usize> = unanswered.iter().copied().collect();
     let own = |w: &WishItem| w.price_info.as_ref().map(|p| (p.fin, p.currency.clone()));
     for (i, w) in items.iter_mut().enumerate() {
-        let Some(p) = prev.iter().find(|p| p.store == w.store && p.id == w.id) else { continue };
+        let Some(&p) = old.get(&(w.store.as_str(), w.id.as_str())) else { continue };
         if own(p) != own(w) { continue }
         if unanswered.contains(&i) { w.cheapest = p.cheapest.clone(); }
         w.lowest = w.lowest.or(p.lowest);
@@ -414,8 +417,10 @@ fn carry_cheapest(items: &mut [WishItem], prev: &[WishItem], unanswered: &[usize
 /// A failed `games?ids=` batch leaves a hot deal without its lowest-ever price for one poll: keep the last
 /// one while the deal (same CheapShark dealID, so same store and game) still has the same price.
 fn carry_deal_lowest(deals: &mut [Deal], prev: &[Deal]) {
+    let old: HashMap<&str, &Deal> = prev.iter().map(|p| (p.id.as_str(), p)).collect();
     for d in deals {
-        let Some(p) = prev.iter().find(|p| p.id == d.id && p.price == d.price) else { continue };
+        let Some(&p) = old.get(d.id.as_str()) else { continue };
+        if p.price != d.price { continue }
         d.lowest = d.lowest.or(p.lowest);
     }
 }
@@ -443,6 +448,14 @@ fn live_sale_key(live: Option<&LiveSale>) -> &str { live.map_or("steam-sale", |l
 /// the spotlight), so only a sale starting from nothing, or a different themed sale, is new.
 fn is_new_sale(last: Option<&str>, key: &str) -> bool {
     last.is_none_or(|l| l != key && l != "steam-sale" && key != "steam-sale")
+}
+
+/// What the snapshot reports for a detected sale: the themed banner when there is one, else the
+/// generic key. The UI keys the sale theme on this, so a sale detected while its banner is rotated
+/// out of the spotlight must still read as "sale on", not as "no sale".
+fn snapshot_live_sale(on: bool, live: Option<LiveSale>) -> Option<LiveSale> {
+    if !on { return None }
+    Some(live.unwrap_or_else(|| LiveSale { key: live_sale_key(None).into(), name: "Steam Sale".into(), url: None }))
 }
 
 async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
@@ -500,7 +513,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
             } else {
                 st.edit(|d| d.last_sale_key = None);
             }
-            live
+            snapshot_live_sale(on, live)
         }
         // app.js syncSaleTheme matches this "Steam sale detection" name to keep the theme as is
         Err(e) => { eprintln!("[sale-detect] {e}"); source_errors.lock().unwrap().push(failure("Steam sale detection", &e)); prev.live_sale.clone() }
@@ -880,8 +893,15 @@ fn free_notice(fresh: &[&Free], weekend: bool, proton: &Proton) -> Option<Notice
 }
 
 /// Record every listed game, hidden ones too, so unhiding one later does not announce it as new.
+/// The set is capped: past the cap only ids still listed are kept, so config.json stays bounded
+/// (a game that delists and much later relists may notify again — the cap is far past years of giveaways).
+const SEEN_FREE_CAP: usize = 20_000;
 fn remember_free(seen: &mut HashSet<String>, games: &[Free]) {
     seen.extend(games.iter().map(|g| g.id.clone()));
+    if seen.len() > SEEN_FREE_CAP {
+        let live: HashSet<&str> = games.iter().map(|g| g.id.as_str()).collect();
+        seen.retain(|id| live.contains(id.as_str()));
+    }
 }
 
 fn notify_new_free(app: &AppHandle, st: &AppState, games: &[Free], raw: &[Free], weekend: bool, proton: &Proton) {
@@ -976,7 +996,9 @@ type TargetHit<'a> = (&'a WishItem, f64, f64);
 
 /// Items at or under their target that have not fired for that target yet (with price and target),
 /// and the new fired map: a target re-arms once the price goes back above it or the target changes.
-/// Hidden games never notify; an item missing from this poll (or without a USD price) keeps its state.
+/// Hidden games never notify, but they still record the fired state, so unhiding one does not notify
+/// a hit that happened while it was hidden. An item missing from this poll (or without a USD price)
+/// keeps its state.
 fn target_hits<'a>(items: &'a [WishItem], targets: &HashMap<String, f64>, fired: &HashMap<String, f64>, hidden: &[String])
     -> (Vec<TargetHit<'a>>, HashMap<String, f64>) {
     let mut next: HashMap<String, f64> = fired.iter().filter(|(k, v)| targets.get(*k) == Some(v)).map(|(k, v)| (k.clone(), *v)).collect();
@@ -985,7 +1007,10 @@ fn target_hits<'a>(items: &'a [WishItem], targets: &HashMap<String, f64>, fired:
         let key = sale_key(w);
         let (Some(&target), Some(price)) = (targets.get(&key), target_price(w)) else { continue };
         if price > target + 0.005 { next.remove(&key); }
-        else if !next.contains_key(&key) && !is_hidden(hidden, &w.name) { next.insert(key, target); hits.push((w, price, target)); }
+        else if !next.contains_key(&key) {
+            next.insert(key, target);
+            if !is_hidden(hidden, &w.name) { hits.push((w, price, target)); }
+        }
     }
     (hits, next)
 }
@@ -1449,7 +1474,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, CS_BLOCKED, normalize_title, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, should_prime, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Prime, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, CS_BLOCKED, normalize_title, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, should_prime, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Prime, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -2146,16 +2171,76 @@ mod tests {
         let lower = HashMap::from([("steam:a".to_string(), 9.0)]);
         assert_eq!(run(vec![item("a", 8.0, "USD")], &lower, &fired, &[]).0, ["a"]);
         assert!(run(vec![item("a", 8.0, "USD")], &none, &fired, &[]).1.is_empty());
-        // non-USD and hidden games are skipped
+        // non-USD and hidden games never notify (hidden ones still record the fired state, see below)
         assert!(run(vec![item("a", 5.0, "EUR")], &targets, &none, &[]).0.is_empty());
         let (hits, fired) = run(vec![item("a", 5.0, "USD")], &targets, &none, &["game A".into()]);
-        assert!(hits.is_empty() && fired.is_empty());
+        assert!(hits.is_empty() && fired.contains_key("steam:a"));
         // the cheaper offer elsewhere counts, and the notice names that store
         let mut w = item("a", 15.0, "USD");
         w.cheapest = Some(Cheapest { store: "Fanatical".into(), price: 9.5, url: String::new() });
         let (hits, _) = target_hits(std::slice::from_ref(&w), &targets, &none, &[]);
         let n = target_notice(&hits).unwrap();
         assert_eq!((n.title.as_str(), n.body.as_str()), ("Under your target: Game a", "Game a is $9.50 on Fanatical (target $10.00)"));
+    }
+
+    #[test]
+    fn a_target_that_fired_while_hidden_does_not_fire_again_after_unhiding() {
+        let item = |fin: f64| WishItem { store: "steam".into(), id: "a".into(), name: "Game a".into(),
+            price_info: Some(Price { fin, currency: Some("USD".into()), ..Default::default() }), ..Default::default() };
+        let targets = HashMap::from([("steam:a".to_string(), 10.0)]);
+        let none = HashMap::new();
+        let hidden = ["game a".to_string()];
+        // hidden and under the target: no notice, but the fired state is kept
+        let low = [item(5.0)];
+        let (hits, fired) = target_hits(&low, &targets, &none, &hidden);
+        assert!(hits.is_empty());
+        assert_eq!(fired, HashMap::from([("steam:a".to_string(), 10.0)]));
+        // still hidden at the next poll: nothing changes
+        let (hits, still) = target_hits(&low, &targets, &fired, &hidden);
+        assert!(hits.is_empty() && still == fired);
+        // unhidden while still under the target: no second notice for the hit from while hidden
+        let (hits, _) = target_hits(&low, &targets, &fired, &[]);
+        assert!(hits.is_empty());
+        // but it re-arms normally: above the target, then under again, notifies once more
+        let high = [item(12.0)];
+        let (_, rearmed) = target_hits(&high, &targets, &fired, &[]);
+        assert!(rearmed.is_empty());
+        let (hits, _) = target_hits(&low, &targets, &rearmed, &[]);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn seen_free_ids_are_capped_to_currently_listed_games() {
+        let game = |id: &str| Free { id: id.into(), title: id.into(), ..Default::default() };
+        let mut seen = HashSet::new();
+        let many: Vec<Free> = (0..super::SEEN_FREE_CAP + 10).map(|i| game(&format!("g{i}"))).collect();
+        remember_free(&mut seen, &many);
+        assert_eq!(seen.len(), super::SEEN_FREE_CAP + 10); // under the cap everything is kept
+        let mut old = HashSet::new();
+        for i in 0..super::SEEN_FREE_CAP { old.insert(format!("old{i}")); }
+        remember_free(&mut old, &[game("now")]); // past the cap: only still-listed ids survive
+        assert_eq!(old, HashSet::from(["now".to_string()]));
+        // under the cap again, history is kept as before
+        let mut seen = HashSet::from(["old".to_string()]);
+        remember_free(&mut seen, &[game("now")]);
+        assert!(seen.contains("old") && seen.contains("now"));
+    }
+
+    #[test]
+    fn a_sale_without_a_themed_banner_is_still_reported_as_live() {
+        let sale = |key: &str| LiveSale { key: key.into(), name: key.into(), url: None };
+        // no sale at all: nothing reported
+        assert!(snapshot_live_sale(false, None).is_none());
+        assert!(snapshot_live_sale(false, Some(sale("summer"))).is_none());
+        // themed banner: reported as itself
+        let s = snapshot_live_sale(true, Some(sale("summer"))).unwrap();
+        assert_eq!((s.key.as_str(), s.url.is_some()), ("summer", false));
+        // sale detected without a banner (spotlight rotated): the generic key, so the UI doesn't
+        // read it as "the sale ended"
+        let s = snapshot_live_sale(true, None).unwrap();
+        assert_eq!(s.key, "steam-sale");
+        assert_eq!(s.name, "Steam Sale");
+        assert!(s.url.is_none());
     }
 
     #[test]
