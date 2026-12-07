@@ -126,14 +126,22 @@ fn exec_path(line: &str) -> Option<String> {
 
 /// The entry with only its `Exec=` line replaced by `exec`, when the app its quoted path records is
 /// gone. Everything else is kept, e.g. `Hidden=true` or `X-GNOME-Autostart-enabled=false` from the
-/// desktop's own autostart settings. A recorded app that still exists is left alone, so trying another
+/// desktop's own autostart settings — and so is every other `Exec=` line: only the first quoted one
+/// (the one `exec_path` parses, the main entry's) is ours to repoint, so a `[Desktop Action …]` group
+/// keeps launching what it launched. A recorded app that still exists is left alone, so trying another
 /// copy doesn't take the entry over. The Flatpak passes `exists = |_| false`: it takes over an entry
 /// left by an AppImage (which it can't see from the sandbox), and its own unquoted line is never repointed.
 #[cfg(any(target_os = "linux", test))]
 fn repaired_entry(text: &str, exec: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
-    let old = text.lines().find_map(exec_path)?;
+    let mut parsed = None;
+    for (i, l) in text.lines().enumerate() {
+        if let Some(path) = exec_path(l) { parsed = Some((i, path)); break; }
+    }
+    let (idx, old) = parsed?;
     if exists(&old) || text.lines().any(|l| l == exec) { return None; }
-    Some(text.lines().map(|l| if l.starts_with("Exec=") { exec } else { l }).collect::<Vec<_>>().join("\n") + "\n")
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines[idx] = exec;
+    Some(lines.join("\n") + "\n")
 }
 
 /// False when the desktop's own autostart settings switched our entry off: those keep the file and add
@@ -274,6 +282,19 @@ mod tests {
         assert!(fixed.lines().any(|l| l == flatpak) && fixed.contains("Hidden=true\n") && fixed.contains("Icon=/i.png"));
         assert!(repaired_entry(&fixed, &flatpak, |_| false).is_none()); // already the Flatpak's
         assert!(repaired_entry(&fixed, &quoted("/opt/dealdrop"), |_| false).is_none()); // a source build doesn't take it back
+    }
+
+    #[test]
+    fn repair_repoints_only_the_main_exec_line() {
+        let old = desktop_entry(&quoted("/gone/DealDrop_0.8.0_amd64.AppImage"), Path::new("/i.png"))
+            + "\n[Desktop Action new-window]\nName=New Window\nExec=\"/usr/bin/other\" --flag\n";
+        let new = quoted("/opt/dealdrop");
+        let fixed = repaired_entry(&old, &new, |_| false).unwrap();
+        assert!(fixed.lines().any(|l| l == new), "the main Exec= is repointed");
+        assert!(fixed.contains("Exec=\"/usr/bin/other\" --flag"), "the action group's own Exec= is untouched");
+        assert!(!fixed.contains("/gone/DealDrop_0.8.0_amd64.AppImage"));
+        // already repaired: nothing to do
+        assert!(repaired_entry(&fixed, &new, |_| false).is_none());
     }
 
     #[test]

@@ -14,8 +14,8 @@ function between (start, end) {
 const sales = app.match(/const SALES = \[[\s\S]*?\n\]/)?.[0]
 const nextSale = app.match(/const next = (SALES\.find\(s => saleState\(s, now\) === 'upcoming'\))/)?.[1]
 assert(sales && nextSale, 'Could not find the sale data or next-sale expression')
-const label = { textContent: '' }
-const context = vm.createContext({ document: { getElementById: () => label } })
+const label = { textContent: '', setAttribute () {}, removeAttribute () {} }
+const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null } })
 vm.runInContext([
   sales,
   between('const DEFAULT_SETTINGS = {', '\nconst UI_PREFS_KEY'),
@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -84,8 +84,16 @@ assert.equal(JSON.stringify(h.parseClaimed('a')), '[]')
 assert.equal(JSON.stringify(h.parseClaimed(null)), '[]')
 assert.equal(JSON.stringify(h.toggleClaimed(['a'], 'b')), '["a","b"]')
 assert.equal(JSON.stringify(h.toggleClaimed(['a', 'b'], 'a')), '["b"]')
-assert.equal(JSON.stringify(h.pruneClaimed(['a', 'gone', 'b'], [{ id: 'b' }, { id: 'a' }, { id: 'c' }])), '["a","b"]')
-assert.equal(JSON.stringify(h.claimedLast([{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }], ['a', 'c']).map(g => g.id)), '["b","d","a","c"]')
+// claims are keyed by type + normalised title, so a game keeps its claim when the surviving source id changes
+const freeGame = (id, title, type = 'free') => ({ id, title, type })
+assert.equal(h.claimKey(freeGame('epic-1', 'Hades!')), h.claimKey(freeGame('gp-9', 'hades')))
+assert.equal(h.claimKey(freeGame('epic-1', 'Hades!')), 'free:hades')
+assert.equal(h.claimKey(freeGame('x', '★★★')), 'free:★★★') // no alphanumeric chars: whitespace-tidy fallback
+assert.equal(h.claimKey({ id: 'w1', title: 'Weekend Game', type: 'weekend' }), 'weekend:weekendgame')
+assert.equal(JSON.stringify(h.pruneClaimed(['gone'], [freeGame('a', 'A'), freeGame('b', 'B')])), '[]')
+// an old claim stored as a raw source id migrates to the key of the game that id belongs to
+assert.equal(JSON.stringify(h.pruneClaimed(['epic-1', 'gp-9', 'gone'], [freeGame('epic-1', 'Hades'), freeGame('gp-9', 'Hades!')])), '["free:hades"]')
+assert.equal(JSON.stringify(h.claimedLast([freeGame('a', 'A'), freeGame('b', 'B'), freeGame('c', 'C'), freeGame('d', 'D')], ['free:a', 'free:c']).map(g => g.id)), '["b","d","a","c"]')
 
 assert.equal(JSON.stringify(h.state.seen), '{"deals":null,"storesales":null,"wishlist":null}') // no localStorage: first run, nothing tagged
 assert.equal(JSON.stringify(h.parseSeen({ deals: ['a', 2], storesales: 'x' })), '{"deals":["a"],"storesales":null,"wishlist":null}')
@@ -114,6 +122,12 @@ assert.equal(JSON.stringify(h.seenIds('wishlist')), '["gog:a:30","gog:d:50"]')
 assert.equal(JSON.stringify(h.seenIds('wishlist', true)), '["gog:a:30"]')
 assert.equal(JSON.stringify(h.mergeSeen({ wishlist: null }, 'wishlist', [], true)), '{"wishlist":[]}') // loaded, nothing on sale: seed empty
 assert.equal(JSON.stringify([...h.newIds([h.wishlistKey(wish('a', 30))], ['gog:a:20'])]), '["gog:a:30"]')
+// Wishlist seen ids work like the store-sales ones: only rows the current tab rendered (plus what was
+// seen before) are recorded, so a store tab that was never open keeps its New tags
+const wrow = (store, id, discount) => ({ store, id, name: id, priceInfo: discount == null ? null : { discount } })
+const wlNow = [wrow('steam', 's1', 30), wrow('gog', 'g1', 50), wrow('steam', 's2', 0), wrow('gog', 'g2', null)]
+assert.equal(JSON.stringify(h.wishlistSeenIds(wlNow, new Set(['steam:s1:30']), ['gog:g1:50', 'gone:x:10'])), '["steam:s1:30","gog:g1:50"]')
+assert.equal(JSON.stringify(h.wishlistSeenIds(wlNow, new Set(['steam:s1:30']), [])), '["steam:s1:30"]') // the GOG tab was never shown
 h.state.wishlist = []; h.state.settings.hidden = []
 
 const items = [
@@ -180,6 +194,8 @@ assert.equal(step('winter'), 'forest/winter')                                  /
 assert.equal(step(null), 'forest/winter')                                      // a failed check at startup doesn't reset it
 assert.equal(step('winter'), 'forest/winter')
 assert.equal(step('winter', { theme: 'winter' }), 'winter/winter')             // picks the sale theme again
+assert.equal(step('steam-sale'), 'winter/winter')                              // banner rotated out, sale still on: theme stays
+assert.equal(step('winter'), 'winter/winter')                                  // banner back: same sale, no flip
 assert.equal(step(''), 'forest/')                                              // sale ends: back to baseTheme
 assert.equal(step('summer'), 'summer/summer')                                  // next different sale switches again
 assert.equal(step('autumn'), 'autumn/autumn')                                  // a sale straight after another switches too
@@ -705,4 +721,43 @@ assert.match(onboardingCss, /:focus-visible\{outline:2px solid var\(--acc\)/)
 assert.doesNotMatch(css, /outline:\s*(none|0\b)/)
 assert.doesNotMatch(onboardingCss, /outline:\s*(none|0\b)/)
 
-console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games, seen deals, list paging, next sale, refresh age, sale themes, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
+// ─── refresh queuing and deferred redraws ───
+// a redraw while a price-target editor is open is deferred (the wishlist deal panel's post-await redraw uses this)
+vm.runInContext(between('const deferRedraw', '\nfunction setAccounts') + '\nglobalThis.deferRedraw = deferRedraw', context)
+assert.equal(context.deferRedraw(), false)
+assert.equal(h.state.redrawPending, false)
+context.document.querySelector = () => ({}) // an editor is open on the current page
+assert.equal(context.deferRedraw(), true)
+assert.equal(h.state.redrawPending, true)
+context.document.querySelector = () => null
+h.state.redrawPending = false
+// a refresh asked for while one is running is queued and runs when that finishes (e.g. a sign-in landing mid-poll)
+{
+  const calls = []
+  let resolveFetch
+  context.window = { api: {
+    launchers: async () => ({}),
+    fetchData: () => { calls.push('fetch'); return new Promise(r => { resolveFetch = r }) },
+    checkNow: async () => { calls.push('check'); return {} },
+  } }
+  for (const n of ['announceStatus', 'applyData', 'renderErrors', 'navigate', 'renderWishlist', 'renderFreeGames']) context[n] = () => {}
+  vm.runInContext(between('async function loadData (', '\n// Red box') + '\nglobalThis.loadData = loadData', context)
+  assert.equal(h.state.refreshing, false)
+  const first = context.loadData()
+  assert.equal(h.state.refreshing, true)
+  context.loadData(true) // mid-run request: queued, not dropped
+  assert.equal(h.state.reloadPending, true)
+  assert.deepEqual(calls, ['fetch'])
+  resolveFetch({})
+  await first
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(calls, ['fetch', 'check']) // the queued refresh ran, forced
+  assert.equal(h.state.refreshing, false)
+  assert.equal(h.state.reloadPending, false)
+  context.window.api.fetchData = async () => { calls.push('fetch'); return {} }
+  await context.loadData()
+  assert.deepEqual(calls, ['fetch', 'check', 'fetch']) // nothing queued: no extra run
+  assert.equal(h.state.reloadPending, false)
+}
+
+console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')

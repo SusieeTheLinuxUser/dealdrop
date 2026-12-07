@@ -64,20 +64,35 @@ function clearUiPrefs () {
   try { localStorage.removeItem(UI_PREFS_KEY); localStorage.removeItem(CLAIMED_KEY); localStorage.removeItem(SEEN_KEY) } catch {}
 }
 
-// Ids of free-to-keep games the user marked as claimed (UI-only, like the prefs above)
+// Free-to-keep games the user marked as claimed (UI-only, like the prefs above). Keyed by type +
+// normalised title, not the source id: the same game reported by two sources dedupes to one card,
+// and when the first source stops listing it the surviving row has another id but the same key.
 const CLAIMED_KEY = 'dealdrop-claimed'
 function parseClaimed (ids) {
   return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []
 }
-function pruneClaimed (ids, games) {
-  const live = new Set(games.map(g => g.id))
-  return ids.filter(id => live.has(id))
+const claimKey = g => {
+  const t = String(g.title ?? '')
+  let k = t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  if (!k) k = t.trim().toLowerCase().replace(/\s+/g, ' ')
+  return `${g.type ?? 'free'}:${k}`
 }
-function toggleClaimed (ids, id) {
-  return ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]
+function pruneClaimed (ids, games) {
+  const byKey = new Map(games.map(g => [claimKey(g), g]))
+  const byId = new Map(games.map(g => [g.id, g]))
+  const out = []
+  for (const id of ids) {
+    // an old claim stored as a raw source id migrates to the key of the game that id belongs to
+    const g = byKey.get(id) ?? byId.get(id)
+    if (g) out.push(claimKey(g))
+  }
+  return [...new Set(out)]
+}
+function toggleClaimed (ids, key) {
+  return ids.includes(key) ? ids.filter(x => x !== key) : [...ids, key]
 }
 function claimedLast (games, ids) {
-  return [...games].sort((a, b) => ids.includes(a.id) - ids.includes(b.id))
+  return [...games].sort((a, b) => ids.includes(claimKey(a)) - ids.includes(claimKey(b)))
 }
 
 const readClaimed = () => parseClaimed(loadJson(CLAIMED_KEY))
@@ -121,6 +136,7 @@ const state = {
   launchers:    {},   // store -> { options:[{key,label}], chosen:{key,label}|null } from the backend
   salesTab:     'steam',
   salesViewed:  new Set(), // Store sales ids shown since the page was last marked seen
+  wishlistViewed: new Set(), // Wishlist keys shown on the current tab since the page was last marked seen
   pageShown:    false, // the open page has been painted with the window on screen (a `--hidden` start renders it unseen)
   redrawPending: false, // a poll arrived while a price-target editor was open; redraw when it closes
   wishlistTab:  'all',
@@ -141,6 +157,8 @@ const state = {
   revealTitle: '', // set by openSearchResult so the page renders far enough to show that row
   wishlistPrivate: false,
   refreshing: false,
+  reloadPending: false, // a refresh asked for while one was running; run it when that finishes
+  reloadForce:  false,
   listFilters: {
     deals: { query: '', ...initialUiPrefs.lists.deals }, storesales: { query: '', ...initialUiPrefs.lists.storesales },
     wishlist: { query: '', ...initialUiPrefs.lists.wishlist },
@@ -793,6 +811,8 @@ function renderWishlist () {
   const onSale = visibleItems.filter(w => (w.priceInfo?.discount ?? 0) >= 20)
   onSaleWrap.style.display = onSale.length ? 'block' : 'none'
   const fresh = unseen('wishlist')
+  // only rows on the current tab count as seen (hidden titles too, so unhiding one isn't new); a search hides the rest
+  if (state.page === 'wishlist') visibleItems.filter(w => (w.priceInfo?.discount ?? 0) > 0).forEach(w => state.wishlistViewed.add(wishlistKey(w)))
   const pageKey = JSON.stringify([state.wishlistTab, filters.query, filters.sort, filters.onSaleOnly])
   const reveal = state.revealTitle && (w => w.name === state.revealTitle)
   renderPaged($('list-wishlist-sale'), onSale, state.wishlistPages.sale, pageKey, w => makeWishlistSaleRow(w, fresh.has(wishlistKey(w))), reveal)
@@ -1052,7 +1072,8 @@ async function selectWishlistGame (w) {
     if (!current()) return
     state.selectedWishlistDeal = empty
   }
-  renderWishlist()
+  // a redraw here would close an open target editor and lose what was typed in it
+  if (!deferRedraw()) renderWishlist()
 }
 
 function renderWishlistDealPanel () {
@@ -1178,7 +1199,7 @@ function updateBadges () {
   if (wb) { wb.querySelector('.badge-count').textContent = onSale; wb.classList.toggle('visible', onSale > 0) }
 
   // Free games still worth a look: unclaimed giveaways plus free weekends (those can't be claimed)
-  const total = state.freeGames.filter(g => !hiddenTitle(g.title) && !state.claimed.includes(g.id)).length + state.freeWeekends.filter(g => !hiddenTitle(g.title)).length
+  const total = state.freeGames.filter(g => !hiddenTitle(g.title) && !state.claimed.includes(claimKey(g))).length + state.freeWeekends.filter(g => !hiddenTitle(g.title)).length
   const fb = document.getElementById('badge-free')
   if (fb) { fb.querySelector('.badge-count').textContent = total; fb.classList.toggle('visible', total > 0) }
 
@@ -1195,6 +1216,12 @@ function salesSeenIds (sales, viewed, old) {
   const before = new Set(old)
   return Object.values(sales).flatMap(list => (list ?? []).map(d => d.id).filter(id => viewed.has(id) || before.has(id)))
 }
+// Wishlist: same idea, keyed by wishlistKey — only the rows the current tab rendered become seen,
+// so a store tab that was never shown keeps its "New" tags.
+function wishlistSeenIds (wishlist, viewed, old) {
+  const before = new Set(old)
+  return wishlist.filter(w => w.priceInfo?.discount > 0).map(wishlistKey).filter(k => viewed.has(k) || before.has(k))
+}
 const unseen = page => newIds(seenIds(page, true), state.seen[page]) // hidden games don't light the dot
 
 // Called when the user leaves the page or hides the window, not on render, so the tags stay while they look
@@ -1202,8 +1229,11 @@ function markSeen (page) {
   if (!SEEN_PAGES.includes(page) || !state.dataLoaded) return
   if (state.seen[page] && !state.pageShown) return // never on screen: not viewed (first run still records everything)
   // First run (nothing stored yet) records every store's sales; later only the tabs the user looked at
-  const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales) : seenIds(page)
+  const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales)
+    : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist)
+    : seenIds(page)
   if (page === 'storesales') state.salesViewed = new Set()
+  if (page === 'wishlist') state.wishlistViewed = new Set()
   // A loaded wishlist with nothing on sale is a real empty set, so the first sale afterwards is new
   state.seen = mergeSeen(state.seen, page, ids, page === 'wishlist' ? state.wishlist.length > 0 : undefined)
   saveJson(SEEN_KEY, state.seen)
@@ -1212,7 +1242,7 @@ function markSeen (page) {
 
 function makeFreeCard (g, tagClass, tagText, claimable = false, hideable = true) {
   const card = document.createElement('div')
-  const claimed = claimable && state.claimed.includes(g.id)
+  const claimed = claimable && state.claimed.includes(claimKey(g))
   card.className = claimed ? 'game-card claimed' : 'game-card'
   const srcClass = ['steam','epic','gog'].includes(g.source) ? g.source : 'other'
   card.innerHTML = `
@@ -1241,17 +1271,17 @@ function makeFreeCard (g, tagClass, tagText, claimable = false, hideable = true)
 
 function makeClaimButton (g, claimed) {
   const button = document.createElement('button')
-  button.type = 'button'; button.className = 'card-btn claim-btn'; button.dataset.id = g.id
+  button.type = 'button'; button.className = 'card-btn claim-btn'; button.dataset.id = claimKey(g)
   button.textContent = claimed ? 'Claimed ✓' : 'Mark claimed'
   button.setAttribute('aria-pressed', String(claimed))
   button.setAttribute('aria-label', `Mark claimed: ${g.title}`)
   button.addEventListener('click', e => {
     e.stopPropagation()
-    state.claimed = toggleClaimed(state.claimed, g.id)
+    state.claimed = toggleClaimed(state.claimed, claimKey(g))
     saveClaimed()
     renderFreeGames()
     // the card moved; keep keyboard focus on its toggle
-    ;[...document.querySelectorAll('#grid-free .claim-btn')].find(b => b.dataset.id === g.id)?.focus()
+    ;[...document.querySelectorAll('#grid-free .claim-btn')].find(b => b.dataset.id === claimKey(g))?.focus()
   })
   return button
 }
@@ -1534,8 +1564,13 @@ window.dealDropOnboarding = { state, baseThemes: BASE_THEMES, lookToggles: LOOK_
 // liveKey: the live sale's key, '' when none, null when detection failed (change nothing).
 // keepTheme: record the sale but leave the theme (the tour's theme pick wins).
 function nextTheme ({ theme, baseTheme, lastSaleTheme }, liveKey, keepTheme = false) {
-  if (liveKey == null || (SALE_THEMES[liveKey] && lastSaleTheme === liveKey)) return { theme, lastSaleTheme }
-  if (SALE_THEMES[liveKey]) return { theme: keepTheme ? theme : liveKey, lastSaleTheme: liveKey }
+  if (liveKey == null) return { theme, lastSaleTheme }
+  if (SALE_THEMES[liveKey]) {
+    if (lastSaleTheme === liveKey) return { theme, lastSaleTheme }
+    return { theme: keepTheme ? theme : liveKey, lastSaleTheme: liveKey }
+  }
+  // a sale with no themed banner right now (the spotlight rotated): still on, so keep the sale theme
+  if (liveKey) return { theme, lastSaleTheme }
   return { theme: SALE_THEMES[theme] ? (BASE_THEMES[baseTheme] ? baseTheme : 'midnight') : theme, lastSaleTheme: '' }
 }
 
@@ -2029,7 +2064,11 @@ function persistSettings (s) {
 }
 
 async function loadData (force = false) {
-  if (state.refreshing) return
+  if (state.refreshing) { // a refresh asked for while one runs is queued, not dropped (e.g. a sign-in landing mid-poll)
+    state.reloadPending = true
+    state.reloadForce = state.reloadForce || force
+    return
+  }
   state.refreshing = true
   if (force) announceStatus('Refreshing…')
   const buttons = [[document.getElementById('btn-check-now'), 'Refresh all'], [document.getElementById('btn-check-settings'), 'Refresh all']]
@@ -2050,6 +2089,12 @@ async function loadData (force = false) {
   } finally {
     state.refreshing = false
     buttons.forEach(([btn, label]) => { if (btn) { btn.disabled = false; btn.textContent = label; btn.removeAttribute('aria-busy') } })
+    if (state.reloadPending) {
+      state.reloadPending = false
+      const again = state.reloadForce
+      state.reloadForce = false
+      loadData(again)
+    }
   }
 }
 
