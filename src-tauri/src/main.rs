@@ -416,11 +416,13 @@ fn carry_cheapest(items: &mut [WishItem], prev: &[WishItem], unanswered: &[usize
 
 /// A failed `games?ids=` batch leaves a hot deal without its lowest-ever price for one poll: keep the last
 /// one while the deal (same CheapShark dealID, so same store and game) still has the same price.
+/// Prior rows are matched by id AND price — CheapShark can list one dealID twice at different prices,
+/// and each price keeps its own carried lowest (the first prior row per id+price wins, as before).
 fn carry_deal_lowest(deals: &mut [Deal], prev: &[Deal]) {
-    let old: HashMap<&str, &Deal> = prev.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut old: HashMap<(&str, u64), &Deal> = HashMap::new();
+    for p in prev { old.entry((p.id.as_str(), p.price.to_bits())).or_insert(p); }
     for d in deals {
-        let Some(&p) = old.get(d.id.as_str()) else { continue };
-        if p.price != d.price { continue }
+        let Some(&p) = old.get(&(d.id.as_str(), d.price.to_bits())) else { continue };
         d.lowest = d.lowest.or(p.lowest);
     }
 }
@@ -681,10 +683,14 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     }
 
     // Prune the seen-id history once per poll, against both free lists together (see prune_seen_free).
-    st.edit(|d| {
-        let live: HashSet<String> = raw_free_games.iter().chain(raw_free_weekends.iter()).map(|g| g.id.clone()).collect();
-        prune_seen_free(&mut d.seen_free_ids, &live);
-    });
+    // Skipped when a free-game source failed this poll: with an empty previous snapshot its rows are
+    // not restored, and pruning then could drop history the source would re-notify once it recovers.
+    if !had_errors {
+        st.edit(|d| {
+            let live: HashSet<String> = raw_free_games.iter().chain(raw_free_weekends.iter()).map(|g| g.id.clone()).collect();
+            prune_seen_free(&mut d.seen_free_ids, &live);
+        });
+    }
 
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
@@ -2770,6 +2776,11 @@ mod tests {
         let mut now = [deal("a", 5.0, None), deal("b", 6.0, None), deal("c", 5.0, Some(3.0)), deal("d", 5.0, None)];
         carry_deal_lowest(&mut now, &prev);
         assert_eq!(now.map(|d| d.lowest), [Some(4.0), None, Some(3.0), None]); // carried, price moved, fresh wins, new deal
+        // one dealID listed twice at different prices: each price keeps its own carried lowest
+        let dup = [deal("a", 5.0, Some(4.0)), deal("a", 7.0, Some(6.0))];
+        let mut now = [deal("a", 7.0, None), deal("a", 5.0, None)];
+        carry_deal_lowest(&mut now, &dup);
+        assert_eq!(now.map(|d| d.lowest), [Some(6.0), Some(4.0)]);
     }
 
     #[test]
