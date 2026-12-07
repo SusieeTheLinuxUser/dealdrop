@@ -680,6 +680,12 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         Prime::Wait => {} // errors on the first poll: leave it unprimed so a later clean poll can seed
     }
 
+    // Prune the seen-id history once per poll, against both free lists together (see prune_seen_free).
+    st.edit(|d| {
+        let live: HashSet<String> = raw_free_games.iter().chain(raw_free_weekends.iter()).map(|g| g.id.clone()).collect();
+        prune_seen_free(&mut d.seen_free_ids, &live);
+    });
+
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
     if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &proton); }
@@ -893,15 +899,18 @@ fn free_notice(fresh: &[&Free], weekend: bool, proton: &Proton) -> Option<Notice
 }
 
 /// Record every listed game, hidden ones too, so unhiding one later does not announce it as new.
-/// The set is capped: past the cap only ids still listed are kept, so config.json stays bounded
-/// (a game that delists and much later relists may notify again — the cap is far past years of giveaways).
-const SEEN_FREE_CAP: usize = 20_000;
 fn remember_free(seen: &mut HashSet<String>, games: &[Free]) {
     seen.extend(games.iter().map(|g| g.id.clone()));
-    if seen.len() > SEEN_FREE_CAP {
-        let live: HashSet<&str> = games.iter().map(|g| g.id.as_str()).collect();
-        seen.retain(|id| live.contains(id.as_str()));
-    }
+}
+
+/// Pruning threshold for the seen-id history, applied once per poll in `run_poll` against the
+/// combined giveaway + weekend ids (pruning inside each `notify_new_free` call would drop the
+/// other list's still-listed ids and re-notify them). It is a threshold, not a hard cap: a current
+/// feed larger than this keeps all of its own ids. Past it only still-listed ids are kept, so
+/// config.json stays bounded — and a game that delists and much later relists may notify again.
+const SEEN_FREE_CAP: usize = 20_000;
+fn prune_seen_free(seen: &mut HashSet<String>, live: &HashSet<String>) {
+    if seen.len() > SEEN_FREE_CAP { seen.retain(|id| live.contains(id)); }
 }
 
 fn notify_new_free(app: &AppHandle, st: &AppState, games: &[Free], raw: &[Free], weekend: bool, proton: &Proton) {
@@ -1474,7 +1483,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, CS_BLOCKED, normalize_title, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, should_prime, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Prime, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, CS_BLOCKED, normalize_title, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, should_prime, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Prime, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -2210,20 +2219,34 @@ mod tests {
     }
 
     #[test]
-    fn seen_free_ids_are_capped_to_currently_listed_games() {
+    fn seen_free_ids_are_pruned_once_per_poll_against_both_free_lists() {
         let game = |id: &str| Free { id: id.into(), title: id.into(), ..Default::default() };
+        // under the threshold everything is kept
         let mut seen = HashSet::new();
-        let many: Vec<Free> = (0..super::SEEN_FREE_CAP + 10).map(|i| game(&format!("g{i}"))).collect();
-        remember_free(&mut seen, &many);
-        assert_eq!(seen.len(), super::SEEN_FREE_CAP + 10); // under the cap everything is kept
-        let mut old = HashSet::new();
-        for i in 0..super::SEEN_FREE_CAP { old.insert(format!("old{i}")); }
-        remember_free(&mut old, &[game("now")]); // past the cap: only still-listed ids survive
-        assert_eq!(old, HashSet::from(["now".to_string()]));
-        // under the cap again, history is kept as before
-        let mut seen = HashSet::from(["old".to_string()]);
-        remember_free(&mut seen, &[game("now")]);
-        assert!(seen.contains("old") && seen.contains("now"));
+        remember_free(&mut seen, &[game("a"), game("b")]);
+        assert_eq!(seen.len(), 2);
+        // past the threshold, pruning once against the combined giveaway + weekend ids keeps both lists
+        let mut seen: HashSet<String> = (0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect();
+        let giveaways = [game("now1")];
+        let weekends = [game("now2")];
+        remember_free(&mut seen, &giveaways);
+        remember_free(&mut seen, &weekends);
+        let live: HashSet<String> = giveaways.iter().chain(weekends.iter()).map(|g| g.id.clone()).collect();
+        prune_seen_free(&mut seen, &live);
+        assert_eq!(seen, HashSet::from(["now1".to_string(), "now2".to_string()]));
+        // pruning against only the giveaway list would drop the weekend ids and re-notify them
+        let mut seen: HashSet<String> = (0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect();
+        remember_free(&mut seen, &giveaways);
+        let live: HashSet<String> = giveaways.iter().map(|g| g.id.clone()).collect();
+        prune_seen_free(&mut seen, &live);
+        assert!(!seen.contains("now2"));
+        // a current feed larger than the threshold keeps all of its own ids
+        let mut seen = HashSet::new();
+        let big: Vec<Free> = (0..super::SEEN_FREE_CAP + 10).map(|i| game(&format!("g{i}"))).collect();
+        remember_free(&mut seen, &big);
+        let live: HashSet<String> = big.iter().map(|g| g.id.clone()).collect();
+        prune_seen_free(&mut seen, &live);
+        assert_eq!(seen.len(), super::SEEN_FREE_CAP + 10);
     }
 
     #[test]

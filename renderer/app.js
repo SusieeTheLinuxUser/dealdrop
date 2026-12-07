@@ -88,6 +88,8 @@ function pruneClaimed (ids, games) {
   }
   return [...new Set(out)]
 }
+// a migrated legacy claim has the same length but different contents, so compare contents
+const claimsChanged = (a, b) => a.length !== b.length || a.some((x, i) => x !== b[i])
 function toggleClaimed (ids, key) {
   return ids.includes(key) ? ids.filter(x => x !== key) : [...ids, key]
 }
@@ -2219,7 +2221,7 @@ function applyData (data) {
   // forget claimed games that left the list; an empty list may be a failed load, so keep them then
   if (state.freeGames.length) {
     const kept = pruneClaimed(state.claimed, state.freeGames)
-    if (kept.length !== state.claimed.length) { state.claimed = kept; saveClaimed() }
+    if (claimsChanged(state.claimed, kept)) { state.claimed = kept; saveClaimed() }
   }
   state.deals        = data.deals        ?? []
   state.dealsSource  = data.dealsSource  ?? ''
