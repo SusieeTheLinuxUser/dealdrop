@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -93,6 +93,11 @@ assert.equal(h.claimKey({ id: 'w1', title: 'Weekend Game', type: 'weekend' }), '
 assert.equal(JSON.stringify(h.pruneClaimed(['gone'], [freeGame('a', 'A'), freeGame('b', 'B')])), '[]')
 // an old claim stored as a raw source id migrates to the key of the game that id belongs to
 assert.equal(JSON.stringify(h.pruneClaimed(['epic-1', 'gp-9', 'gone'], [freeGame('epic-1', 'Hades'), freeGame('gp-9', 'Hades!')])), '["free:hades"]')
+// the migration must be applied even when the array length is unchanged (one legacy claim -> one key)
+assert.equal(h.claimsChanged(['epic-1'], ['free:hades']), true)
+assert.equal(h.claimsChanged(['free:hades'], ['free:hades']), false)
+assert.equal(h.claimsChanged(['a', 'b'], ['a']), true)
+assert.equal(h.claimsChanged(['a'], ['a', 'b']), true)
 assert.equal(JSON.stringify(h.claimedLast([freeGame('a', 'A'), freeGame('b', 'B'), freeGame('c', 'C'), freeGame('d', 'D')], ['free:a', 'free:c']).map(g => g.id)), '["b","d","a","c"]')
 
 assert.equal(JSON.stringify(h.state.seen), '{"deals":null,"storesales":null,"wishlist":null}') // no localStorage: first run, nothing tagged
