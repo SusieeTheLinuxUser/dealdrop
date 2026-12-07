@@ -73,7 +73,9 @@ function parseClaimed (ids) {
 }
 const claimKey = g => {
   const t = String(g.title ?? '')
-  let k = t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  // Unicode Alphabetic + numeric, like the backend's title_key (char::is_alphanumeric): combining
+  // vowel signs (e.g. Devanagari U+093E) are Alphabetic and must stay, so distinct titles stay distinct
+  let k = t.toLowerCase().replace(/[^\p{Alphabetic}\p{N}]+/gu, '')
   if (!k) k = t.trim().toLowerCase().replace(/\s+/g, ' ')
   return `${g.type ?? 'free'}:${k}`
 }
