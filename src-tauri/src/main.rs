@@ -169,7 +169,10 @@ fn write_config(path: &std::path::Path, text: &str) -> Result<(), String> {
 struct AppState {
     path: PathBuf,
     db: Mutex<Db>,
-    snapshot: Mutex<Option<Snapshot>>,
+    /// The last snapshot and the account generation it was polled at: a snapshot from an older
+    /// generation (a sign-in landed while a poll was in flight) is last-good data only — it must
+    /// not be handed to a waiting poll or to loadData as if it were current.
+    snapshot: Mutex<Option<(u64, Snapshot)>>,
     poll_lock: AsyncMutex<()>,
     account_generation: AtomicU64,
     wake: Notify,
@@ -255,7 +258,7 @@ fn refresh_tray(app: &AppHandle) {
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
         let snap = h.state::<AppState>().snapshot.lock().unwrap().clone();
-        if let Some(snap) = snap { update_tray(&h, &snap); }
+        if let Some((_, snap)) = snap { update_tray(&h, &snap); }
     });
 }
 
@@ -340,6 +343,10 @@ fn sale_soon_notice(sale: &Sale) -> (String, String) {
 
 // ─── Poll ─────────────────────────────────────────────────────────────────────
 
+/// Whether a stored snapshot was polled at `generation`: only such a snapshot is current enough to
+/// hand to a waiting poll caller or to the UI (fetch_data); an older one is last-good fallback data.
+fn snapshot_is_current(stored: Option<u64>, generation: u64) -> bool { stored == Some(generation) }
+
 async fn poll(app: &AppHandle) -> Snapshot {
     let st = app.state::<AppState>();
     // One poll at a time; a second caller just waits for the first one's result, unless a sign-in
@@ -348,7 +355,13 @@ async fn poll(app: &AppHandle) -> Snapshot {
         Ok(g) => g,
         Err(_) => {
             let g = st.poll_lock.lock().await;
-            if let Some(s) = st.snapshot.lock().unwrap().clone() { return s; }
+            // Hand over the stored snapshot only when it was polled at the current account
+            // generation; a sign-in that landed while the running poll was in flight left an
+            // older one, and this caller must poll itself rather than return it as fresh.
+            let generation = st.account_generation.load(Ordering::SeqCst);
+            if let Some((sgen, s)) = st.snapshot.lock().unwrap().clone() {
+                if snapshot_is_current(Some(sgen), generation) { return s; }
+            }
             g
         }
     };
@@ -357,7 +370,7 @@ async fn poll(app: &AppHandle) -> Snapshot {
         let snap = run_poll(app, &st, generation).await;
         let mut snapshot = st.snapshot.lock().unwrap();
         if st.account_generation.load(Ordering::SeqCst) != generation { continue; }
-        *snapshot = Some(snap.clone());
+        *snapshot = Some((generation, snap.clone()));
         break snap;
     };
     let _ = app.emit("data-update", &snap);
@@ -450,6 +463,14 @@ fn restore_by_prefix(old: &[Free], prefix: &str) -> Vec<Free> {
 /// of its sources has seeded). `legacy` — an upgraded config, primed or with seen ids already
 /// stored — counts every source as seeded, so it notifies right away like the old whole-app flag.
 /// A source that keeps failing just waits for its first success instead of holding the others back.
+/// A config from before per-source priming counts as legacy (seed everything, notify right away)
+/// only via the old `primed` flag, or via seen ids recorded while no per-source seeding had
+/// happened yet — ids seeded per source must not flip a fresh install into legacy mode, or a
+/// source that keeps failing would be marked seeded and notify on its first success.
+fn legacy_priming(primed: bool, seen_free: usize, primed_sources: usize) -> bool {
+    primed || (seen_free > 0 && primed_sources == 0)
+}
+
 fn priming_plan(legacy: bool, primed_sources: &HashSet<String>, sources: &[(&str, bool)]) -> (Vec<String>, bool, bool) {
     let seeded = |n: &str| legacy || primed_sources.contains(n);
     let to_seed = sources.iter().filter(|(n, ok)| *ok && !seeded(n)).map(|(n, _)| (*n).to_string()).collect();
@@ -479,7 +500,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let (settings, steam_id, gog, epic) = st.read(|d| {
         (d.settings.clone(), d.steam_id.clone(), d.gog.clone(), d.epic.clone())
     });
-    let prev = st.snapshot.lock().unwrap().clone().unwrap_or_default();
+    let prev = st.snapshot.lock().unwrap().as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
 
     let source_errors = Mutex::new(Vec::<String>::new());
     if let Some(why) = CONFIG_STUCK.get().cloned().or_else(|| st.save_error.lock().unwrap().clone()) { source_errors.lock().unwrap().push(failure("Settings aren't being saved", &why)); }
@@ -717,7 +738,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // notifies right away, as the old whole-app flag did. (After the tier lookups above, so the
     // free-game alerts can name the tier.)
     let had_errors = *free_failed.lock().unwrap();
-    let legacy = st.read(|d| d.primed || !d.seen_free_ids.is_empty());
+    let legacy = st.read(|d| legacy_priming(d.primed, d.seen_free_ids.len(), d.primed_sources.len()));
     let plan_src: Vec<(&str, bool)> = src.iter().map(|(n, ok, _)| (*n, *ok)).collect();
     let (to_seed, games_notify, weekends_notify) = priming_plan(legacy, &st.read(|d| d.primed_sources.clone()), &plan_src);
     if legacy && st.read(|d| !d.primed || d.primed_sources.len() < src.len()) {
@@ -793,9 +814,10 @@ fn proton_apply(cache: &mut HashMap<String, ProtonEntry>, got: Vec<(String, R<Op
     cache.retain(|_, e| now.saturating_sub(e.at) < PROTON_FORGET_MS);
 }
 
-/// (key → answer) for the listed keys, from the cache as it is now.
-fn proton_known(cache: &HashMap<String, ProtonEntry>, ids: &[String]) -> HashMap<String, String> {
-    ids.iter().filter_map(|id| Some((id.clone(), cache.get(id)?.tier.clone()?))).collect()
+/// (key → answer) for the listed keys, from the cache as it is now, negative answers included:
+/// a cached `None` is a confident "no" (stored only for a healthy `Ok(None)`), not a cache miss.
+fn proton_known_full(cache: &HashMap<String, ProtonEntry>, ids: &[String]) -> HashMap<String, Option<String>> {
+    ids.iter().filter_map(|id| cache.get(id).map(|e| (id.clone(), e.tier.clone()))).collect()
 }
 
 /// Keys that need a lookup across several groups: missing from the cache or older than a week,
@@ -816,7 +838,7 @@ async fn proton_cached_groups<F: std::future::Future<Output = R<Option<String>>>
     st: &AppState, groups: &[&[String]], cap: usize,
     cache: fn(&Db) -> &HashMap<String, ProtonEntry>, cache_mut: fn(&mut Db) -> &mut HashMap<String, ProtonEntry>,
     ask: impl Fn(String) -> F,
-) -> HashMap<String, String> {
+) -> HashMap<String, Option<String>> {
     let now = now_ms();
     let stale: Vec<String> = st.read(|d| proton_stale_groups(cache(d), groups, now, cap));
     use futures::StreamExt;
@@ -824,8 +846,8 @@ async fn proton_cached_groups<F: std::future::Future<Output = R<Option<String>>>
         .map(|k| { let a = ask(k.clone()); async move { (k, a.await) } })
         .buffer_unordered(4).collect().await;
     let all: Vec<String> = groups.iter().flat_map(|g| g.iter().cloned()).collect();
-    if got.is_empty() { return st.read(|d| proton_known(cache(d), &all)); }
-    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known(cache(d), &all) })
+    if got.is_empty() { return st.read(|d| proton_known_full(cache(d), &all)); }
+    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known_full(cache(d), &all) })
 }
 
 /// Steam appid → ProtonDB tier for the `id_groups` from the cache, first looking up the missing
@@ -835,12 +857,13 @@ async fn proton_cached_groups<F: std::future::Future<Output = R<Option<String>>>
 async fn proton_tiers(st: &AppState, id_groups: &[&[String]]) -> HashMap<String, String> {
     if !cfg!(target_os = "linux") { return HashMap::new(); }
     proton_cached_groups(st, id_groups, PROTON_PER_POLL, |d| &d.proton, |d| &mut d.proton, |id| async move { protondb_tier(&id).await }).await
+        .into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
 }
 
 /// Steam appid → CheapShark gameID for the wishlist (`games?steamAppID=` takes a single appid —
 /// a list answers only the first), from the `cs_appids` cache, first looking up the missing and
 /// week-old ones: at most CS_LOOKUP_PER_POLL per poll, 4 at a time, one request per appid.
-async fn cs_appid_games(st: &AppState, apps: &[String]) -> HashMap<String, String> {
+async fn cs_appid_games(st: &AppState, apps: &[String]) -> HashMap<String, Option<String>> {
     let group = [apps];
     proton_cached_groups(st, &group, CS_LOOKUP_PER_POLL, |d| &d.cs_appids, |d| &mut d.cs_appids,
         |a| async move { cheapshark_game_for_appid(&a).await }).await
@@ -848,7 +871,7 @@ async fn cs_appid_games(st: &AppState, apps: &[String]) -> HashMap<String, Strin
 
 /// Normalised title → CheapShark gameID for wishlist items without a Steam appid, from the
 /// `cs_titles` cache, same per-poll cap and concurrency (one exact-title request per title).
-async fn cs_title_games(st: &AppState, titles: &[String]) -> HashMap<String, String> {
+async fn cs_title_games(st: &AppState, titles: &[String]) -> HashMap<String, Option<String>> {
     let group = [titles];
     proton_cached_groups(st, &group, CS_LOOKUP_PER_POLL, |d| &d.cs_titles, |d| &mut d.cs_titles,
         |t| async move { cheapshark_game_for_title(&t).await }).await
@@ -858,8 +881,8 @@ async fn cs_title_games(st: &AppState, titles: &[String]) -> HashMap<String, Str
 /// snapshot's `steamIds` and `Proton::tier` all read), with the appid found under the
 /// normalised key. Looking the result up by `norm_title(t)` instead would miss any title whose
 /// normalisation changes it ("Hades™").
-fn title_match_map(titles: &[&String], ids_by_key: &HashMap<String, String>) -> HashMap<String, String> {
-    titles.iter().filter_map(|t| Some(((*t).clone(), ids_by_key.get(&norm_title(t))?.clone()))).collect()
+fn title_match_map(titles: &[&String], ids_by_key: &HashMap<String, Option<String>>) -> HashMap<String, String> {
+    titles.iter().filter_map(|t| Some(((*t).clone(), ids_by_key.get(&norm_title(t)).and_then(|o| o.clone())?))).collect()
 }
 
 /// Listed title → Steam appid for the `title_groups` (games listed without one: Epic, GOG, other
@@ -1210,8 +1233,14 @@ fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) {
 
 #[tauri::command]
 async fn fetch_data(app: AppHandle) -> Snapshot {
-    let cached = app.state::<AppState>().snapshot.lock().unwrap().clone();
-    match cached { Some(s) => s, None => poll(&app).await }
+    let st = app.state::<AppState>();
+    // Serve the stored snapshot only when it is from the current account generation (loadData
+    // right after a sign-in must not get the previous account's snapshot); otherwise poll.
+    let generation = st.account_generation.load(Ordering::SeqCst);
+    if let Some((sgen, s)) = st.snapshot.lock().unwrap().clone() {
+        if snapshot_is_current(Some(sgen), generation) { return s; }
+    }
+    poll(&app).await
 }
 
 #[tauri::command]
@@ -1235,7 +1264,7 @@ fn forget_sales(seen: &mut HashSet<String>, store: &str) { seen.retain(|k| !k.st
 /// state instead of re-arming on an empty previous snapshot. A fresh poll fills the new
 /// account's rows.
 fn signin_cleared_snapshot(st: &AppState, store: &str) {
-    if let Some(s) = st.snapshot.lock().unwrap().as_mut() {
+    if let Some((_, s)) = st.snapshot.lock().unwrap().as_mut() {
         s.wishlist.retain(|w| w.store != store);
         s.wishlist_private = false;
     }
@@ -1289,7 +1318,7 @@ fn signed_out(d: &mut Db, store: &str) {
 #[tauri::command]
 fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
     st.edit(|d| { signed_out(d, &store); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    if let Some(s) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
+    if let Some((_, s)) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
     // the store's sale count leaves the tray now, not at the next poll
     refresh_tray(&app);
     accounts(&st)
@@ -1596,7 +1625,7 @@ mod tests {
         assert!(super::proton_stale(&cache, &["x".into()], 5_000, 10).is_empty());
         super::proton_apply(&mut cache, vec![], 5_000);
         assert!(cache.contains_key("x"));
-        assert_eq!(super::proton_known(&cache, &["x".into()]), HashMap::from([("x".to_string(), "gold".to_string())]));
+        assert_eq!(super::proton_known_full(&cache, &["x".into()]), HashMap::from([("x".to_string(), Some("gold".to_string()))]));
     }
 
     #[test]
@@ -1724,7 +1753,7 @@ mod tests {
         // Macroscope on #45: steam_matches' result is keyed by the original title (the UI's
         // steamIds and Proton::tier read it that way); the cache/lookup keys are normalized.
         // A caller looking the result up by norm_title(t) would lose "Hades™"'s match.
-        let ids_by_key = HashMap::from([("hades".to_string(), "1145360".to_string())]);
+        let ids_by_key = HashMap::from([("hades".to_string(), Some("1145360".to_string()))]);
         let titles = vec!["Hades™".to_string(), "Hades".to_string()];
         let refs: Vec<&String> = titles.iter().collect();
         let m = super::title_match_map(&refs, &ids_by_key);
@@ -1799,8 +1828,15 @@ mod tests {
         assert_eq!(db.proton.get("pending").unwrap().tier, None);
         assert_eq!(db.proton.get("new").unwrap().at, now);
         // what the snapshot gets: tiers that exist, nothing for unknown ids or "no rating yet"
-        let known = super::proton_known(&db.proton, &["new".into(), "pending".into(), "retry".into(), "gone".into()]);
-        assert_eq!(known, HashMap::from([("new".to_string(), "platinum".to_string()), ("retry".to_string(), "bronze".to_string())]));
+        // the full map keeps the confident "no rating" (pending); the tier view drops it
+        let known = super::proton_known_full(&db.proton, &["new".into(), "pending".into(), "retry".into(), "gone".into()]);
+        assert_eq!(known, HashMap::from([
+            ("new".to_string(), Some("platinum".to_string())),
+            ("pending".to_string(), None),
+            ("retry".to_string(), Some("bronze".to_string())),
+        ]));
+        let tiers = known.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect::<HashMap<_, _>>();
+        assert_eq!(tiers, HashMap::from([("new".to_string(), "platinum".to_string()), ("retry".to_string(), "bronze".to_string())]));
     }
 
     /// The cuts Settings offers (JS `cuts:` arrays) must be exactly what `snap_cuts` clamps to,
@@ -2004,6 +2040,33 @@ mod tests {
         let primed = HashSet::from(["epic".to_string(), "steam".to_string(), "steam-ftk".to_string(), "gamerpower".to_string()]);
         let (_, games, weekends) = priming_plan(false, &primed, &fw_down);
         assert!(games && !weekends);
+    }
+
+    #[test]
+    fn partial_per_source_seeding_does_not_count_as_legacy() {
+        // multi-poll regression: on a fresh install epic seeds on poll 1 while gamerpower is down;
+        // the seen ids that leaves behind must NOT flip the next poll into legacy mode — otherwise
+        // gamerpower would be marked seeded without ever succeeding and notify on its first success
+        assert!(!super::legacy_priming(false, 5, 1)); // per-source seeding happened: not legacy
+        assert!(super::legacy_priming(true, 0, 0)); // genuine legacy config: old primed flag
+        assert!(super::legacy_priming(false, 5, 0)); // seen ids from before per-source seeding
+        assert!(!super::legacy_priming(false, 0, 0)); // fresh install, nothing seen yet
+        // and gamerpower still seeds silently when it first succeeds
+        let primed = HashSet::from(["epic".to_string()]);
+        let all_ok = [("epic", true), ("gamerpower", true)];
+        let (seed, games, _) = super::priming_plan(false, &primed, &all_ok);
+        assert_eq!(seed, vec!["gamerpower".to_string()]);
+        assert!(games); // epic (already seeded) notifies, gamerpower seeds silently
+    }
+
+    #[test]
+    fn only_a_current_generation_snapshot_is_handed_over() {
+        // a waiting poll caller / loadData may take the stored snapshot only when it was polled
+        // at the current account generation; an older one (sign-in during an in-flight poll)
+        // is last-good data and forces a fresh poll
+        assert!(super::snapshot_is_current(Some(3), 3));
+        assert!(!super::snapshot_is_current(Some(2), 3));
+        assert!(!super::snapshot_is_current(None, 3));
     }
 
     fn game(id: &str, title: &str, source: &str, kind: &str) -> Free {
