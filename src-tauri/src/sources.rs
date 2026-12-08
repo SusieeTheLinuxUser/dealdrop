@@ -2443,7 +2443,20 @@ pub(crate) mod unit {
             super::cheapshark_deals_by_game(&m.to_string());
             super::parse_cheapest_deal(&m, &stores);
         }
-        let games = json!({"10": {"cheapest": "4.25", "cheapestDealID": "a", "cheapestPriceEver": {"price": "4.25"}, "deals": [{"dealID": "a", "storeID": "1"}]}});
+        // the real games?ids= batch shape: the offer lives in deals[].price (no root cheapest fields)
+        let games = json!({"10": {"cheapestPriceEver": {"price": "4.25"}, "deals": [{"dealID": "a", "storeID": "1", "price": "4.25", "retailPrice": "20.00", "savings": "78.75"}]}});
+        // baseline: the unmutated fixture really produces an offer, so the mutations below are checked against it
+        let base = super::parse_cheapshark_games(&games.to_string());
+        assert_eq!(base["10"].cheapest, Some(4.25));
+        assert_eq!(base["10"].deal.as_deref(), Some("a"));
+        let mut base_item = super::WishItem {
+            app_id: Some("1145360".into()),
+            price_info: Some(super::Price { fin: 10.0, discount: 50, currency: Some("USD".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let answered = super::assign_cheapest(std::slice::from_mut(&mut base_item), &[(0, "10".to_string())], &base, &stores);
+        assert_eq!(answered, vec![0]);
+        assert_eq!(base_item.cheapest.as_ref().map(|c| (c.price, c.url.as_str())), Some((4.25, "https://www.cheapshark.com/redirect?dealID=a")));
         for m in mutations(&games) {
             let parsed = super::parse_cheapshark_games(&m.to_string());
             for g in parsed.values() {

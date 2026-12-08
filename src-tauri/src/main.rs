@@ -814,10 +814,14 @@ fn proton_apply(cache: &mut HashMap<String, ProtonEntry>, got: Vec<(String, R<Op
     cache.retain(|_, e| now.saturating_sub(e.at) < PROTON_FORGET_MS);
 }
 
-/// (key → answer) for the listed keys, from the cache as it is now, negative answers included:
-/// a cached `None` is a confident "no" (stored only for a healthy `Ok(None)`), not a cache miss.
-fn proton_known_full(cache: &HashMap<String, ProtonEntry>, ids: &[String]) -> HashMap<String, Option<String>> {
-    ids.iter().filter_map(|id| cache.get(id).map(|e| (id.clone(), e.tier.clone()))).collect()
+/// (key → answer) for the listed keys, from the cache as it is now. A cached `None` is a confident
+/// "no" only while it is fresh (stored only for a healthy `Ok(None)`): an expired one survives only
+/// because its refresh failed, so it is left out and its item stays unanswered (a fired price target
+/// on it is not re-armed by a stale "no offer"). Positive answers are always projected.
+fn proton_known_full(cache: &HashMap<String, ProtonEntry>, ids: &[String], now: u64) -> HashMap<String, Option<String>> {
+    ids.iter()
+        .filter_map(|id| cache.get(id).filter(|e| e.tier.is_some() || now.saturating_sub(e.at) <= PROTON_TTL_MS).map(|e| (id.clone(), e.tier.clone())))
+        .collect()
 }
 
 /// Keys that need a lookup across several groups: missing from the cache or older than a week,
@@ -846,8 +850,8 @@ async fn proton_cached_groups<F: std::future::Future<Output = R<Option<String>>>
         .map(|k| { let a = ask(k.clone()); async move { (k, a.await) } })
         .buffer_unordered(4).collect().await;
     let all: Vec<String> = groups.iter().flat_map(|g| g.iter().cloned()).collect();
-    if got.is_empty() { return st.read(|d| proton_known_full(cache(d), &all)); }
-    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known_full(cache(d), &all) })
+    if got.is_empty() { return st.read(|d| proton_known_full(cache(d), &all, now)); }
+    st.edit(|d| { proton_apply(cache_mut(d), got, now); proton_known_full(cache(d), &all, now) })
 }
 
 /// Steam appid → ProtonDB tier for the `id_groups` from the cache, first looking up the missing
@@ -1625,7 +1629,7 @@ mod tests {
         assert!(super::proton_stale(&cache, &["x".into()], 5_000, 10).is_empty());
         super::proton_apply(&mut cache, vec![], 5_000);
         assert!(cache.contains_key("x"));
-        assert_eq!(super::proton_known_full(&cache, &["x".into()]), HashMap::from([("x".to_string(), Some("gold".to_string()))]));
+        assert_eq!(super::proton_known_full(&cache, &["x".into()], 5_000), HashMap::from([("x".to_string(), Some("gold".to_string()))]));
     }
 
     #[test]
@@ -1829,7 +1833,7 @@ mod tests {
         assert_eq!(db.proton.get("new").unwrap().at, now);
         // what the snapshot gets: tiers that exist, nothing for unknown ids or "no rating yet"
         // the full map keeps the confident "no rating" (pending); the tier view drops it
-        let known = super::proton_known_full(&db.proton, &["new".into(), "pending".into(), "retry".into(), "gone".into()]);
+        let known = super::proton_known_full(&db.proton, &["new".into(), "pending".into(), "retry".into(), "gone".into()], now);
         assert_eq!(known, HashMap::from([
             ("new".to_string(), Some("platinum".to_string())),
             ("pending".to_string(), None),
@@ -1837,6 +1841,27 @@ mod tests {
         ]));
         let tiers = known.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect::<HashMap<_, _>>();
         assert_eq!(tiers, HashMap::from([("new".to_string(), "platinum".to_string()), ("retry".to_string(), "bronze".to_string())]));
+    }
+
+    #[test]
+    fn an_expired_cached_negative_is_not_projected_as_a_confident_answer() {
+        // A cached "no such game" is confident only while fresh (≤ PROTON_TTL_MS). Once stale it is
+        // retried; if that refresh FAILS the old entry survives — but it must not be projected as
+        // an answer anymore, or its item would count as answered and a fired price target on it
+        // could re-arm (and re-notify) on a later successful lookup.
+        let now = 60 * 86_400_000;
+        let week = super::PROTON_TTL_MS;
+        let cache = HashMap::from([
+            ("fresh-neg".to_string(), super::ProtonEntry { tier: None, at: now - week + 1 }),
+            ("stale-neg".to_string(), super::ProtonEntry { tier: None, at: now - week - 1 }), // survived a failed refresh
+            ("stale-pos".to_string(), super::ProtonEntry { tier: Some("36".into()), at: now - week - 1 }),
+        ]);
+        let known = super::proton_known_full(&cache, &["fresh-neg".into(), "stale-neg".into(), "stale-pos".into()], now);
+        assert_eq!(known, HashMap::from([
+            ("fresh-neg".to_string(), None),                    // fresh negative: still confident
+            ("stale-pos".to_string(), Some("36".to_string())),   // positive answers always project
+        ]));
+        assert!(!known.contains_key("stale-neg"), "an expired negative must stay unanswered");
     }
 
     /// The cuts Settings offers (JS `cuts:` arrays) must be exactly what `snap_cuts` clamps to,
