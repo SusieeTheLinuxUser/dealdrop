@@ -407,6 +407,18 @@ function storeKeyFor (store) {
   return ['steam', 'gog', 'epic'].find(key => value.includes(key)) ?? value
 }
 const gameStoreName = store => ({steam:'Steam', gog:'GOG', epic:'Epic Games'}[String(store ?? '').toLowerCase()] ?? String(store ?? 'Store'))
+// The launcher backend only acts on the store's own domain (launchers.rs), so the app
+// button is offered only when the card's URL is on it: a GamerPower card links to
+// gamerpower.com, and its "Steam app" button would just open the browser anyway.
+const STORE_DOMAINS = { steam: ['steampowered.com', 'steamcommunity.com'], gog: ['gog.com'], epic: ['epicgames.com'] }
+const urlOnStoreDomain = (store, url) => {
+  const domains = STORE_DOMAINS[storeKeyFor(store)]
+  if (!domains || !url) return false
+  try {
+    const host = new URL(url).hostname
+    return domains.some(d => host === d || host.endsWith('.' + d))
+  } catch { return false }
+}
 const hasAccount = () => Object.values(state.accounts).some(Boolean)
 const onSaleItems = () => state.wishlist.filter(w => (w.priceInfo?.discount ?? 0) >= 20)
 
@@ -660,7 +672,7 @@ function startRefreshAgeTimer () {
 function makeCardActions (store, url, id, title) {
   const wrap     = document.createElement('div')
   wrap.className = 'card-actions'
-  const ch = launcherOf(store)
+  const ch = urlOnStoreDomain(store, url) ? launcherOf(store) : null
   if (ch) {
     const appBtn = document.createElement('button')
     appBtn.type = 'button'; appBtn.className = 'card-btn steam-btn'; appBtn.title = `Open in ${ch.label}`; appBtn.textContent = ch.label

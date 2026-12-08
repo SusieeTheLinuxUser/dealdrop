@@ -15,7 +15,7 @@ const sales = app.match(/const SALES = \[[\s\S]*?\n\]/)?.[0]
 const nextSale = app.match(/const next = (SALES\.find\(s => saleState\(s, now\) === 'upcoming'\))/)?.[1]
 assert(sales && nextSale, 'Could not find the sale data or next-sale expression')
 const label = { textContent: '', setAttribute () {}, removeAttribute () {} }
-const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null } })
+const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null }, URL })
 vm.runInContext([
   sales,
   between('const DEFAULT_SETTINGS = {', '\nconst UI_PREFS_KEY'),
@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -370,6 +370,18 @@ assert.equal(h.gameStoreName('gog'), 'GOG')
 assert.equal(h.gameStoreName('epic'), 'Epic Games')
 assert.equal(h.gameStoreName('other'), 'other')
 assert.equal(h.gameStoreName(), 'Store')
+// the app button only appears when the card URL is on the store's own domain
+assert.equal(h.urlOnStoreDomain('steam', 'https://store.steampowered.com/app/620/?utm=1'), true)
+assert.equal(h.urlOnStoreDomain('Steam', 'https://steamcommunity.com/id/x'), true)
+assert.equal(h.urlOnStoreDomain('gog', 'https://www.gog.com/en/game/the_witcher_3'), true)
+assert.equal(h.urlOnStoreDomain('epic', 'https://store.epicgames.com/en-US/p/slug'), true)
+assert.equal(h.urlOnStoreDomain('steam', 'https://www.gamerpower.com/giveaway/123'), false)
+assert.equal(h.urlOnStoreDomain('gamerpower', 'https://www.gamerpower.com/giveaway/123'), false)
+assert.equal(h.urlOnStoreDomain('steam', 'https://steampowered.com.evil.example/app/60'), false)
+assert.equal(h.urlOnStoreDomain('steam', 'https://notsteampowered.com/app/60'), false)
+assert.equal(h.urlOnStoreDomain('steam', 'not a url'), false)
+assert.equal(h.urlOnStoreDomain('steam', ''), false)
+assert.equal(h.urlOnStoreDomain('steam', undefined), false)
 assert.equal(h.srcIcon('steam'), '🎮')
 assert.equal(h.srcIcon('epic'), '🕹️')
 assert.equal(h.srcIcon('gog'), '⚔️')

@@ -80,9 +80,11 @@ struct Db {
     gog: Option<Tokens>,
     epic: Option<Tokens>,
     last_sale_key: Option<String>,
+    /// Consecutive "sale is off" polls; `last_sale_key` is cleared only after 2+ of them.
+    sale_off_polls: u64,
     /// Start date ("2026-12-17") of the sale we already sent the day-before heads-up for.
     last_sale_soon_key: Option<String>,
-    seen_free_ids: HashSet<String>,
+    seen_free_ids: SeenFreeIds,
     seen_sale_ids: HashSet<String>,
     seen_deal_ids: HashSet<String>,
     /// Price targets already notified: key → the target that fired (a changed target fires again).
@@ -103,6 +105,29 @@ struct Db {
     cs_appids: HashMap<String, ProtonEntry>,
     /// Normalised title → CheapShark gameID for wishlist items without a Steam appid, same rules.
     cs_titles: HashMap<String, ProtonEntry>,
+}
+
+/// Seen free-giveaway ids → when each was last listed (ms). Old configs stored a plain array of
+/// ids (seen once); those load with `at = 0`, i.e. long unlisted, and age out unless relisted.
+#[derive(Serialize, Clone, Default)]
+#[serde(transparent)]
+struct SeenFreeIds(HashMap<String, u64>);
+
+impl SeenFreeIds {
+    fn contains(&self, id: &str) -> bool { self.0.contains_key(id) }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn len(&self) -> usize { self.0.len() }
+    fn insert(&mut self, id: String, at: u64) { self.0.insert(id, at); }
+}
+
+impl<'de> Deserialize<'de> for SeenFreeIds {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(SeenFreeIds(match Value::deserialize(d)? {
+            Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(|s| (s.to_string(), 0))).collect(),
+            Value::Object(m) => m.into_iter().filter_map(|(k, x)| x.as_u64().map(|t| (k, t))).collect(),
+            _ => HashMap::new(),
+        }))
+    }
 }
 
 /// A cached lookup answer and when it was fetched (ms). `tier` holds the answered string — a
@@ -178,6 +203,9 @@ struct AppState {
     wake: Notify,
     /// Why the last config write failed; the next one that works clears it. Shown in the error box like `CONFIG_STUCK`.
     save_error: Mutex<Option<String>>,
+    /// The config text as last written; `save` skips the write when it is unchanged, so the
+    /// several `edit` calls per poll don't each serialize+fsync the whole file under the db lock.
+    last_saved: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -195,8 +223,18 @@ impl AppState {
         Some(out)
     }
     /// Write the db to disk; a failure is kept in `save_error` (and printed), a success clears it.
+    /// An unchanged db is not rewritten (the per-poll edits would otherwise fsync the whole
+    /// config several times per poll while the sync UI commands wait on this lock).
     fn save(&self, db: &Db) {
-        let saved = serde_json::to_string_pretty(db).map_err(|e| e.to_string()).and_then(|text| write_config(&self.path, &text));
+        let Ok(text) = serde_json::to_string_pretty(db) else {
+            let msg = "config.json couldn't be serialized".to_string();
+            eprintln!("{msg}");
+            *self.save_error.lock().unwrap() = Some(msg);
+            return;
+        };
+        if self.last_saved.lock().unwrap().as_deref() == Some(text.as_str()) { return; }
+        let saved = write_config(&self.path, &text);
+        if saved.is_ok() { *self.last_saved.lock().unwrap() = Some(text); }
         *self.save_error.lock().unwrap() = saved.err().map(|e| {
             let msg = format!("{} couldn't be written ({e}). Check the folder's permissions and free space.", self.path.display());
             eprintln!("{msg}");
@@ -482,6 +520,21 @@ fn is_new_sale(last: Option<&str>, key: &str) -> bool {
     last.is_none_or(|l| l != key && l != "steam-sale" && key != "steam-sale")
 }
 
+/// (new `last_sale_key`, new off-poll count) after a sale-detection poll. On "on", the themed
+/// key wins and a generic one doesn't overwrite a themed key (the banner coming back isn't a
+/// new sale). On "off", the key is cleared only after 2+ consecutive off polls: a single off
+/// poll mid-sale (spotlight rotated, heavy-discount count dipped under 8) must not end the
+/// sale and re-send the "sale started" notice when it flips back.
+fn sale_key_after_poll(on: bool, key: &str, last_sale_key: Option<String>, off_polls: u64) -> (Option<String>, u64) {
+    if on {
+        let set = key != "steam-sale" || last_sale_key.is_none();
+        (if set { Some(key.to_string()) } else { last_sale_key }, 0)
+    } else {
+        let n = off_polls + 1;
+        (if n >= 2 { None } else { last_sale_key }, n)
+    }
+}
+
 /// What the snapshot reports for a detected sale: the themed banner when there is one, else the
 /// generic key. The UI keys the sale theme on this, so a sale detected while its banner is rotated
 /// out of the spotlight must still read as "sale on", not as "no sale".
@@ -538,18 +591,17 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // 1b. Steam major sale (always checked: it also drives the sale themes)
     let live_sale = match sale_res {
         Ok((on, live)) => {
-            if on {
-                // Keyed on the stable theme key: the banner's display text can change during one sale.
-                let key = live_sale_key(live.as_ref());
-                if settings.notify_major_sale && st.read(|d| is_new_sale(d.last_sale_key.as_deref(), key)) {
-                    let name = live.as_ref().map_or("Steam Sale", |l| l.name.as_str());
-                    notify(app, "🎉 Steam sale started!", &format!("{name} is live — go grab some deals."));
-                }
-                // Keep a themed key over the generic one, so the banner coming back isn't a new sale.
-                st.edit(|d| if key != "steam-sale" || d.last_sale_key.is_none() { d.last_sale_key = Some(key.into()) });
-            } else {
-                st.edit(|d| d.last_sale_key = None);
+            // Keyed on the stable theme key: the banner's display text can change during one sale.
+            let key = live_sale_key(live.as_ref());
+            if on && settings.notify_major_sale && st.read(|d| is_new_sale(d.last_sale_key.as_deref(), key)) {
+                let name = live.as_ref().map_or("Steam Sale", |l| l.name.as_str());
+                notify(app, "🎉 Steam sale started!", &format!("{name} is live — go grab some deals."));
             }
+            st.edit(|d| {
+                let (k, n) = sale_key_after_poll(on, key, d.last_sale_key.clone(), d.sale_off_polls);
+                d.last_sale_key = k;
+                d.sale_off_polls = n;
+            });
             snapshot_live_sale(on, live)
         }
         // app.js syncSaleTheme matches this "Steam sale detection" name to keep the theme as is
@@ -749,11 +801,12 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     if legacy && st.read(|d| !d.primed || d.primed_sources.len() < src.len()) {
         st.edit(|d| { d.primed = true; for (n, _, _) in &src { d.primed_sources.insert(n.to_string()); } });
     } else if !to_seed.is_empty() {
+        let now = now_ms();
         st.edit(|d| {
             for (n, _, list) in &src {
                 if to_seed.iter().any(|s| s == n) {
                     d.primed_sources.insert(n.to_string());
-                    d.seen_free_ids.extend(list.iter().map(|g| g.id.clone()));
+                    remember_free(&mut d.seen_free_ids, list, now);
                 }
             }
         });
@@ -765,17 +818,18 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // Skipped when a free-game source failed this poll: with an empty previous snapshot its rows are
     // not restored, and pruning then could drop history the source would re-notify once it recovers.
     if !had_errors {
+        let now = now_ms();
         st.edit(|d| {
             let live: HashSet<String> = raw_free_games.iter().chain(raw_free_weekends.iter()).map(|g| g.id.clone()).collect();
-            prune_seen_free(&mut d.seen_free_ids, &live);
+            prune_seen_free(&mut d.seen_free_ids, &live, now);
         });
     }
 
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
-    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &proton); }
+    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
     notify_targets(app, st, generation, &fresh, &cs_unanswered); // setting a target is the opt-in, so no extra toggle
-    if settings.notify_big_deal { notify_big_deals(app, st, &deals, &proton); }
+    if settings.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
 
     Snapshot {
         free_games, free_weekends, free_upcoming, free_loot, sales, live_sale, deals, deals_source, deals_error,
@@ -954,7 +1008,7 @@ async fn fresh_tokens(_app: &AppHandle, st: &AppState, t: Tokens, gog: bool) -> 
 /// or a fresh request when that one failed (it comes back empty) — a transient store-list
 /// failure must not also block "cheaper elsewhere" store naming for this poll.
 async fn stores_for_prices(shared: HashMap<String, String>) -> HashMap<String, String> {
-    if shared.is_empty() { cheapshark_stores().await } else { shared }
+    if shared.is_empty() { cheapshark_stores_cached().await } else { shared }
 }
 
 /// Hot deals, plus the CheapShark stores map they were named with (the wishlist price pass
@@ -963,7 +1017,7 @@ async fn stores_for_prices(shared: HashMap<String, String>) -> HashMap<String, S
 async fn hot_deals() -> (Vec<Deal>, String, Option<String>, HashMap<String, String>) {
     match cheapshark_deals_with_stores().await {
         Ok((d, stores)) => (d, "CheapShark".into(), None, stores_for_prices(stores).await),
-        Err(e) => (vec![], String::new(), Some(e), cheapshark_stores().await),
+        Err(e) => (vec![], String::new(), Some(e), cheapshark_stores_cached().await),
     }
 }
 
@@ -991,7 +1045,7 @@ fn normalize_hidden(hidden: Vec<String>) -> Vec<String> {
 }
 
 /// Already notified when `seen` has the id of any raw (pre-dedupe) row for the same game, from any source.
-fn fresh_free<'a>(items: &'a [Free], raw: &[Free], seen: &HashSet<String>, hidden: &[String]) -> Vec<&'a Free> {
+fn fresh_free<'a>(items: &'a [Free], raw: &[Free], seen: &SeenFreeIds, hidden: &[String]) -> Vec<&'a Free> {
     items.iter().filter(|g| !raw.iter().any(|r| free_key(r) == free_key(g) && seen.contains(&r.id)) && !is_hidden(hidden, &g.title)).collect()
 }
 
@@ -1011,8 +1065,8 @@ fn free_notice(fresh: &[&Free], weekend: bool, proton: &Proton) -> Option<Notice
 }
 
 /// Record every listed game, hidden ones too, so unhiding one later does not announce it as new.
-fn remember_free(seen: &mut HashSet<String>, games: &[Free]) {
-    seen.extend(games.iter().map(|g| g.id.clone()));
+fn remember_free(seen: &mut SeenFreeIds, games: &[Free], now: u64) {
+    for g in games { seen.insert(g.id.clone(), now); }
 }
 
 /// Pruning threshold for the seen-id history, applied once per poll in `run_poll` against the
@@ -1023,15 +1077,19 @@ fn remember_free(seen: &mut HashSet<String>, games: &[Free]) {
 /// free-game source fails, so during an outage the history can grow past the cap until a fully
 /// successful poll prunes it back.
 const SEEN_FREE_CAP: usize = 20_000;
-fn prune_seen_free(seen: &mut HashSet<String>, live: &HashSet<String>) {
-    if seen.len() > SEEN_FREE_CAP { seen.retain(|id| live.contains(id)); }
+/// A seen free id not listed for this long is forgotten, so a giveaway that repeats under the
+/// same id months later (Epic re-runs, `steam-ftk-<appid>`, GamerPower ids) notifies again.
+const SEEN_FREE_FORGET_MS: u64 = 30 * 86_400_000;
+fn prune_seen_free(seen: &mut SeenFreeIds, live: &HashSet<String>, now: u64) {
+    seen.0.retain(|id, at| live.contains(id) || now.saturating_sub(*at) < SEEN_FREE_FORGET_MS);
+    if seen.len() > SEEN_FREE_CAP { seen.0.retain(|id, _| live.contains(id)); }
 }
 
 /// Record this poll's raw ids (hidden ones too) and notify about the fresh rows the caller
 /// computed against the pre-seed seen set (see run_poll).
 fn notify_new_free(app: &AppHandle, st: &AppState, fresh: &[&Free], unseen: bool, raw: &[Free], weekend: bool, proton: &Proton) {
     if !unseen { return; }
-    st.edit(|d| remember_free(&mut d.seen_free_ids, raw));
+    st.edit(|d| remember_free(&mut d.seen_free_ids, raw, now_ms()));
     if let Some(n) = free_notice(fresh, weekend, proton) { notify(app, &n.title, &n.body); }
 }
 
@@ -1093,7 +1151,7 @@ fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u3
     for w in items { if discount(w) < 5 { seen.remove(&sale_key(w)); } }
 }
 
-fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], proton: &Proton) {
+fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, proton: &Proton) {
     // Check, notify and write under one lock: a poll from before an account change must neither notify nor record,
     // and a logout cannot slip in between the check and the notice.
     st.edit_at(Some(at), |d| {
@@ -1101,6 +1159,7 @@ fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], 
         let n = wishlist_notice(&fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, min_cut), proton);
         if let Some(n) = n { notify(app, &n.title, &n.body); }
         remember_wishlist(&mut d.seen_sale_ids, items, min_cut);
+        prune_sale_keys(&mut d.seen_sale_ids, listed, errors);
     });
 }
 
@@ -1180,7 +1239,7 @@ fn fresh_big_deals<'a>(items: &'a [Deal], seen: &HashSet<String>, hidden: &[Stri
     items.iter().filter(|x| x.cut >= min_cut && !seen.contains(&x.id) && !is_hidden(hidden, &x.title)).collect()
 }
 
-fn notify_big_deals(app: &AppHandle, st: &AppState, deals: &[Deal], proton: &Proton) {
+fn notify_big_deals(app: &AppHandle, st: &AppState, deals: &[Deal], deals_ok: bool, proton: &Proton) {
     let (fresh, min_cut): (Vec<&Deal>, u32) = st.read(|d| (fresh_big_deals(deals, &d.seen_deal_ids, &d.settings.hidden, d.settings.big_deal_min_cut), d.settings.big_deal_min_cut));
     if let [d] = fresh[..] {
         notify(app, &format!("🔥 {}% off: {}", d.cut, d.title), &format!("{} — ${:.2}{}", d.shop, d.price, proton_suffix(&d.app_id, &d.title, proton)));
@@ -1189,13 +1248,35 @@ fn notify_big_deals(app: &AppHandle, st: &AppState, deals: &[Deal], proton: &Pro
         notify(app, &format!("{} deals at {}%+ off", fresh.len(), min_cut), &(names.join(", ") + if fresh.len() > 4 { "…" } else { "" }));
     }
     // Hysteresis stays 15 points below the selected notification threshold.
-    st.edit(|s| remember_big_deals(&mut s.seen_deal_ids, deals, min_cut));
+    st.edit(|s| {
+        remember_big_deals(&mut s.seen_deal_ids, deals, min_cut);
+        // Only when the fetch worked: on a failure the list is the last good one (empty on a
+        // fresh start), which must not drop the history.
+        if deals_ok { prune_deal_ids(&mut s.seen_deal_ids, deals); }
+    });
 }
 
 /// Every deal at the cut is recorded, hidden ones too, so unhiding one does not announce it as new.
 fn remember_big_deals(seen: &mut HashSet<String>, deals: &[Deal], min_cut: u32) {
     seen.extend(deals.iter().filter(|d| d.cut >= min_cut).map(|d| d.id.clone()));
     for d in deals { if d.cut < min_cut.saturating_sub(15) { seen.remove(&d.id); } }
+}
+
+/// Bound the seen-sale history to the currently listed rows (a removed/bought wishlist game's
+/// sale key goes, so a relisted sale can notify again). Keys of stores that failed this poll are
+/// kept: their restored rows are listed, but on a fresh start there are none, and their history
+/// must survive the poll.
+fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &HashMap<String, String>) {
+    let live: HashSet<String> = listed.iter().map(sale_key).collect();
+    seen.retain(|k| live.contains(k) || errors.keys().any(|s| k.starts_with(&format!("{s}:"))));
+}
+
+/// Bound the seen-deal history to the current top list (called only when the deals fetch
+/// worked): a deal that left the top 60 while still discounted is forgotten, so it can notify
+/// again if it comes back.
+fn prune_deal_ids(seen: &mut HashSet<String>, deals: &[Deal]) {
+    let live: HashSet<&str> = deals.iter().map(|d| d.id.as_str()).collect();
+    seen.retain(|id| live.contains(id.as_str()));
 }
 
 // ─── Commands ─────────────────────────────────────────────────────────────────
@@ -1359,29 +1440,37 @@ fn open_url(app: AppHandle, url: String) -> bool {
 }
 
 #[tauri::command]
-fn launchers(st: State<AppState>) -> HashMap<&'static str, launchers::StoreLaunchers> {
-    let (gog, epic) = st.read(|d| (d.settings.launcher_gog.clone(), d.settings.launcher_epic.clone()));
-    // Each resolve spawns a scheme-detection subprocess; run the three in parallel so the
-    // command (on the main thread, at startup and on every manual refresh) waits once, not three times.
-    let (steam, epic_r, gog_r) = std::thread::scope(|s| {
-        let a = s.spawn(|| launchers::resolve("steam", "auto"));
-        let b = s.spawn(|| launchers::resolve("epic", &epic));
-        let c = s.spawn(|| launchers::resolve("gog", &gog));
-        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
-    });
-    HashMap::from([("steam", steam), ("epic", epic_r), ("gog", gog_r)])
+async fn launchers(app: AppHandle) -> HashMap<&'static str, launchers::StoreLaunchers> {
+    let (gog, epic) = app.state::<AppState>().read(|d| (d.settings.launcher_gog.clone(), d.settings.launcher_epic.clone()));
+    // This command is the session refresh of the scheme cache; each probe spawns a subprocess
+    // (in the Flatpak via `flatpak-spawn --host`), so run off the main thread and the three
+    // stores in parallel, waiting once instead of three times.
+    launchers::refresh_schemes();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (steam, epic_r, gog_r) = std::thread::scope(|s| {
+            let a = s.spawn(|| launchers::resolve("steam", "auto"));
+            let b = s.spawn(|| launchers::resolve("epic", &epic));
+            let c = s.spawn(|| launchers::resolve("gog", &gog));
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+        });
+        HashMap::from([("steam", steam), ("epic", epic_r), ("gog", gog_r)])
+    }).await.unwrap_or_default()
 }
 
 /// Open a store page in the preferred installed launcher, falling back to the browser.
 #[tauri::command]
-fn open_in_app(app: AppHandle, store: String, url: String, id: Option<String>) -> bool {
+async fn open_in_app(app: AppHandle, store: String, url: String, id: Option<String>) -> bool {
     let Some(parsed) = safe_https(&url) else { return false };
     let pref = app.state::<AppState>().read(|d| match store.as_str() {
         "gog" => d.settings.launcher_gog.clone(),
         "epic" => d.settings.launcher_epic.clone(),
         _ => "auto".into(),
     });
-    let chosen = launchers::resolve(&store, &pref).chosen;
+    // The scheme answers are cached per session, so a click no longer spawns a subprocess on
+    // the UI thread; a cold cache still probes, but on a blocking thread.
+    let store2 = store.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || launchers::resolve(&store2, &pref).chosen)
+        .await.ok().flatten();
     chosen.and_then(|c| launchers::link(&store, c.key, &parsed, id.as_deref()))
         .is_some_and(|l| open_raw(&app, &l))
         || open_raw(&app, parsed.as_str())
@@ -1394,7 +1483,9 @@ async fn open_deal_in_app(app: AppHandle, store: String, title: String, fallback
         "epic" => d.settings.launcher_epic.clone(),
         _ => "browser".into(),
     });
-    let chosen = launchers::resolve(&store, &pref).chosen;
+    let store2 = store.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || launchers::resolve(&store2, &pref).chosen)
+        .await.ok().flatten();
     if let Some(chosen) = chosen {
         let target = match store.as_str() {
             "gog" => sources::gog_product_for_title(&title).await.ok().flatten().map(|id|
@@ -1538,6 +1629,7 @@ fn main() {
                 account_generation: AtomicU64::new(0),
                 wake: Notify::new(),
                 save_error: Mutex::new(None),
+                last_saved: Mutex::new(None),
             });
             std::thread::spawn(autostart::refresh); // off the startup path: reads the autostart file
 
@@ -1628,7 +1720,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, prune_sale_keys, prune_deal_ids, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -2087,7 +2179,7 @@ mod tests {
         let gp_row = game("gp-1", "Hades", "gamerpower", "free");
         let raw = vec![epic_row.clone(), gp_row];
         let deduped = super::dedupe_free(raw.clone()); // keeps epic's row
-        let seen: HashSet<String> = ["epic-0".into()].into(); // epic seeded before; gp-1 unseen
+        let seen = seen_free(&["epic-0"], 0); // epic seeded before; gp-1 unseen
         let primed_before: HashSet<String> = ["epic".into()].into();
         let legacy = false;
         let seeded_before = |g: &super::Free| legacy || primed_before.contains(&g.source);
@@ -2131,6 +2223,13 @@ mod tests {
         Free { id: id.into(), title: title.into(), source: source.into(), kind: kind.into(), ..Default::default() }
     }
 
+    /// Seen free ids for tests: `at` = when each was last listed (ms).
+    fn seen_free(ids: &[&str], at: u64) -> super::SeenFreeIds {
+        let mut s = super::SeenFreeIds::default();
+        for id in ids { s.insert(id.to_string(), at); }
+        s
+    }
+
     fn wish(id: &str, name: &str, off: Option<u32>) -> WishItem {
         WishItem {
             store: "steam".into(), id: id.into(), name: name.into(),
@@ -2167,7 +2266,7 @@ mod tests {
     fn hidden_titles_suppress_all_notification_types() {
         let hidden = vec!["HADES".to_string()];
         let free = vec![game("steam-1", " Hades ", "steam", "free"), game("steam-2", "Control", "steam", "free")];
-        assert_eq!(fresh_free(&free, &free, &HashSet::new(), &hidden).iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-2"]);
+        assert_eq!(fresh_free(&free, &free, &seen_free(&[], 0), &hidden).iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-2"]);
         let wishlist = vec![wish("1", "Hades", Some(40)), wish("2", "Control", Some(40))];
         assert_eq!(fresh_wishlist(&wishlist, &HashSet::new(), &hidden, 20).iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["2"]);
         let deals = vec![Deal { id: "1".into(), title: "Hades".into(), cut: 90, ..Default::default() }, Deal { id: "2".into(), title: "Control".into(), cut: 90, ..Default::default() }];
@@ -2178,9 +2277,9 @@ mod tests {
     fn hidden_matches_are_recorded_so_unhiding_does_not_notify() {
         let hidden = vec!["Hades".to_string()];
         let free = vec![game("steam-1", "Hades", "steam", "free")];
-        let mut seen = HashSet::new();
+        let mut seen = seen_free(&[], 0);
         assert!(fresh_free(&free, &free, &seen, &hidden).is_empty());
-        remember_free(&mut seen, &free);
+        remember_free(&mut seen, &free, 100);
         assert!(fresh_free(&free, &free, &seen, &[]).is_empty());
 
         let wishlist = vec![wish("1", "Hades", Some(40)), wish("2", "Control", Some(10))];
@@ -2200,12 +2299,12 @@ mod tests {
     #[test]
     fn new_free_id_notifies_once_then_is_recorded() {
         let games = vec![game("steam-ftk-1", "Hades", "steam", "free")];
-        let mut seen = HashSet::new();
+        let mut seen = seen_free(&[], 0);
         let fresh = fresh_free(&games, &games, &seen, &[]);
         let n = free_notice(&fresh, false, &super::Proton::default()).unwrap();
         assert_eq!(n.title, "Free: Hades");
         assert_eq!(n.body, "Hades is free on Steam!");
-        seen.extend(fresh.iter().map(|g| g.id.clone()));
+        remember_free(&mut seen, &games, 100);
         assert!(fresh_free(&games, &games, &seen, &[]).is_empty());
         assert!(free_notice(&fresh_free(&games, &games, &seen, &[]), false, &super::Proton::default()).is_none());
     }
@@ -2216,10 +2315,10 @@ mod tests {
             game("steam-10", "Old", "steam", "free"),
             game("epic-2", "New", "epic", "free"),
         ];
-        let seen = HashSet::<String>::from(["steam-10".into()]);
+        let seen = seen_free(&["steam-10"], 100);
         let fresh = fresh_free(&games, &games, &seen, &[]);
         assert_eq!(fresh.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-2"]);
-        let seen = HashSet::<String>::from(["steam-10".into(), "epic-2".into()]);
+        let seen = seen_free(&["steam-10", "epic-2"], 100);
         assert!(fresh_free(&games, &games, &seen, &[]).is_empty());
     }
 
@@ -2227,7 +2326,7 @@ mod tests {
     fn cross_source_free_ids_prevent_duplicate_notice_after_epic_ends() {
         let raw = vec![game("epic-x", "Control", "epic", "free"), game("gp-1", "Control", "epic", "free")];
         let deduped = dedupe_free(raw.clone());
-        let seen = HashSet::from(["gp-1".to_string()]);
+        let seen = seen_free(&["gp-1"], 100);
         assert!(fresh_free(&deduped, &raw, &seen, &[]).is_empty());
     }
 
@@ -2235,7 +2334,7 @@ mod tests {
     fn cross_source_free_ids_prevent_duplicate_notice_after_gamerpower_first() {
         let raw = vec![game("gp-1", "Control", "epic", "free"), game("epic-x", "Control", "epic", "free")];
         let deduped = dedupe_free(raw.clone());
-        let seen = HashSet::from(["epic-x".to_string()]);
+        let seen = seen_free(&["epic-x"], 100);
         assert!(fresh_free(&deduped, &raw, &seen, &[]).is_empty());
     }
 
@@ -2250,19 +2349,19 @@ mod tests {
             game("steam-ftk-1", "Hades", "steam", "free"),
             game("steam-ftk-2", "Control", "steam", "free"),
         ];
-        let mut seen = HashSet::<String>::from(["steam-10".into(), "epic-1".into()]);
+        let mut seen = seen_free(&["steam-10", "epic-1"], 0);
         let fresh = fresh_free(&games, &games, &seen, &[]);
         assert_eq!(fresh.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-ftk-1", "steam-ftk-2"]);
         let n = free_notice(&fresh, false, &super::Proton::default()).unwrap();
         assert_eq!(n.title, "2 free games available");
         assert_eq!(n.body, "Hades, Control");
-        seen.extend(fresh.iter().map(|g| g.id.clone()));
+        for g in &fresh { seen.insert(g.id.clone(), 1); }
         assert!(fresh_free(&games, &games, &seen, &[]).is_empty());
     }
 
     #[test]
     fn weekend_and_free_notices_use_different_wording() {
-        let seen = HashSet::new();
+        let seen = seen_free(&[], 0);
         let hades = [game("steam-1", "Hades", "steam", "free")];
         let free = free_notice(&fresh_free(&hades, &hades, &seen, &[]), false, &super::Proton::default()).unwrap();
         assert_eq!(free.title, "Free: Hades");
@@ -2383,7 +2482,7 @@ mod tests {
         ]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "steam-ftk-1091500");
-        let n = free_notice(&fresh_free(&rows, &rows, &HashSet::new(), &[]), false, &super::Proton::default()).unwrap();
+        let n = free_notice(&fresh_free(&rows, &rows, &seen_free(&[], 0), &[]), false, &super::Proton::default()).unwrap();
         assert_eq!(n.title, "Free: Hades");
         assert_eq!(n.body, "Hades is free on Steam!");
     }
@@ -2458,32 +2557,75 @@ mod tests {
     #[test]
     fn seen_free_ids_are_pruned_once_per_poll_against_both_free_lists() {
         let game = |id: &str| Free { id: id.into(), title: id.into(), ..Default::default() };
+        let day = 86_400_000u64;
+        let now = 100 * day;
         // under the threshold everything is kept
-        let mut seen = HashSet::new();
-        remember_free(&mut seen, &[game("a"), game("b")]);
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &[game("a"), game("b")], now);
         assert_eq!(seen.len(), 2);
         // past the threshold, pruning once against the combined giveaway + weekend ids keeps both lists
-        let mut seen: HashSet<String> = (0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect();
+        let mut seen = seen_free(&(0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect::<Vec<_>>().iter().map(|s| s.as_str()).collect::<Vec<_>>(), 0);
         let giveaways = [game("now1")];
         let weekends = [game("now2")];
-        remember_free(&mut seen, &giveaways);
-        remember_free(&mut seen, &weekends);
+        remember_free(&mut seen, &giveaways, now);
+        remember_free(&mut seen, &weekends, now);
         let live: HashSet<String> = giveaways.iter().chain(weekends.iter()).map(|g| g.id.clone()).collect();
-        prune_seen_free(&mut seen, &live);
-        assert_eq!(seen, HashSet::from(["now1".to_string(), "now2".to_string()]));
+        prune_seen_free(&mut seen, &live, now);
+        assert_eq!(seen.0.keys().cloned().collect::<HashSet<_>>(), HashSet::from(["now1".to_string(), "now2".to_string()]));
         // pruning against only the giveaway list would drop the weekend ids and re-notify them
-        let mut seen: HashSet<String> = (0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect();
-        remember_free(&mut seen, &giveaways);
+        let mut seen = seen_free(&(0..super::SEEN_FREE_CAP).map(|i| format!("old{i}")).collect::<Vec<_>>().iter().map(|s| s.as_str()).collect::<Vec<_>>(), 0);
+        remember_free(&mut seen, &giveaways, now);
         let live: HashSet<String> = giveaways.iter().map(|g| g.id.clone()).collect();
-        prune_seen_free(&mut seen, &live);
+        prune_seen_free(&mut seen, &live, now);
         assert!(!seen.contains("now2"));
         // a current feed larger than the threshold keeps all of its own ids
-        let mut seen = HashSet::new();
+        let mut seen = seen_free(&[], 0);
         let big: Vec<Free> = (0..super::SEEN_FREE_CAP + 10).map(|i| game(&format!("g{i}"))).collect();
-        remember_free(&mut seen, &big);
+        remember_free(&mut seen, &big, now);
         let live: HashSet<String> = big.iter().map(|g| g.id.clone()).collect();
-        prune_seen_free(&mut seen, &live);
+        prune_seen_free(&mut seen, &live, now);
         assert_eq!(seen.len(), super::SEEN_FREE_CAP + 10);
+    }
+
+    #[test]
+    fn a_free_id_unlisted_for_a_month_is_forgotten_so_a_repeat_giveaway_notifies_again() {
+        // L2: Epic re-runs and steam-ftk-<appid> keep their ids across giveaways; seen ids used
+        // to live until the 20k cap, so a repeat months later was silently skipped.
+        let day = 86_400_000u64;
+        let now = 100 * day;
+        let games = [game("epic-7", "Hades", "epic", "free")];
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &games, now - 40 * day); // listed 40 days ago, now gone
+        let live: HashSet<String> = HashSet::new();
+        prune_seen_free(&mut seen, &live, now);
+        assert!(seen.is_empty(), "unlisted for 40 days: forgotten");
+        // unlisted for 29 days: still remembered
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &games, now - 29 * day);
+        prune_seen_free(&mut seen, &live, now);
+        assert!(seen.contains("epic-7"));
+        // relisted after the forget: notifies again (fresh_free sees it as new)
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &games, now - 40 * day);
+        prune_seen_free(&mut seen, &live, now);
+        let fresh = fresh_free(&games, &games, &seen, &[]);
+        assert_eq!(fresh.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-7"]);
+        // a currently listed id is refreshed, not forgotten
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &games, now - 40 * day);
+        let live: HashSet<String> = games.iter().map(|g| g.id.clone()).collect();
+        remember_free(&mut seen, &games, now);
+        prune_seen_free(&mut seen, &live, now);
+        assert!(seen.contains("epic-7"));
+        // old configs (plain array of ids) load with at = 0: forgotten unless relisted
+        let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": ["epic-7"]})).unwrap();
+        assert!(db.seen_free_ids.contains("epic-7"));
+        let mut seen = db.seen_free_ids;
+        prune_seen_free(&mut seen, &HashSet::new(), now);
+        assert!(seen.is_empty());
+        // and the new map shape loads too
+        let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": {"epic-7": 123}})).unwrap();
+        assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&123));
     }
 
     #[test]
@@ -2692,6 +2834,7 @@ mod tests {
             account_generation: std::sync::atomic::AtomicU64::new(0),
             wake: tokio::sync::Notify::new(),
             save_error: std::sync::Mutex::new(None),
+            last_saved: std::sync::Mutex::new(None),
         }
     }
 
@@ -2713,6 +2856,36 @@ mod tests {
         st.save(&db);
         assert!(st.save_error.lock().unwrap().is_none());
         assert!(std::fs::read_to_string(&st.path).unwrap().contains("\"1\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_config_is_not_rewritten() {
+        use std::os::unix::fs::PermissionsExt;
+        // L5: the several edits per poll must not each fsync the whole config. After the first
+        // write, a read-only config dir makes any further write fail — a no-op edit must not
+        // even try (no save_error), a changed one must (and fail here).
+        let dir = std::env::temp_dir().join(format!("dealdrop-nosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = test_state(Db::default());
+        st.path = dir.join("config.json");
+        // save() directly: edit() would be a no-op once another test has set CONFIG_STUCK
+        let db = Db::default();
+        st.save(&db); // first write
+        assert!(st.save_error.lock().unwrap().is_none());
+        assert!(st.path.exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::write(dir.join("probe"), "").is_ok(); // root ignores the mode: nothing to test
+        if !writable {
+            st.save(&db); // nothing changed: no write attempted
+            assert!(st.save_error.lock().unwrap().is_none(), "a no-op save must not rewrite the config");
+            let changed = Db { primed: true, ..Default::default() }; // changed: the write is attempted (and fails here)
+            st.save(&changed);
+            assert!(st.save_error.lock().unwrap().is_some());
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2771,6 +2944,31 @@ mod tests {
         assert!(st.edit_at(Some(now), |d| super::record_targets(d, &items, &HashSet::new())).flatten().is_some());
         assert!(st.read(|d| !d.fired_targets.is_empty()));
         let _ = std::fs::remove_file(&st.path);
+    }
+
+    #[test]
+    fn a_single_off_poll_mid_sale_does_not_end_the_sale() {
+        // U-b: one off poll (spotlight rotated, heavy-discount count dipped) keeps last_sale_key,
+        // so the next on poll is not a new sale and doesn't notify again.
+        let (k, n) = super::sale_key_after_poll(true, "autumn", None, 0);
+        assert_eq!((k.as_deref(), n), (Some("autumn"), 0));
+        let (k, n) = super::sale_key_after_poll(false, "steam-sale", k, n);
+        assert_eq!((k.as_deref(), n), (Some("autumn"), 1));
+        let (k, n) = super::sale_key_after_poll(true, "steam-sale", k, n); // banner back: same sale
+        assert_eq!((k.as_deref(), n), (Some("autumn"), 0));
+        assert!(!super::is_new_sale(k.as_deref(), "steam-sale"));
+        // two consecutive off polls end it: the next sale (even the same key next year) is new
+        let (k, n) = super::sale_key_after_poll(false, "steam-sale", k, n);
+        let (k, n) = super::sale_key_after_poll(false, "steam-sale", k, n);
+        assert_eq!((k.as_deref(), n), (None, 2));
+        assert!(super::is_new_sale(k.as_deref(), "autumn"));
+        // a themed key always overwrites; a generic one doesn't overwrite a themed one
+        let (k, _) = super::sale_key_after_poll(true, "winter", Some("autumn".into()), 0);
+        assert_eq!(k.as_deref(), Some("winter"));
+        let (k, _) = super::sale_key_after_poll(true, "steam-sale", Some("winter".into()), 0);
+        assert_eq!(k.as_deref(), Some("winter"));
+        let (k, _) = super::sale_key_after_poll(true, "steam-sale", None, 0);
+        assert_eq!(k.as_deref(), Some("steam-sale"));
     }
 
     #[test]
@@ -2975,6 +3173,25 @@ mod tests {
         assert_eq!([0, 1, 5, 15, 60, 240, 720, 1440].map(snapped), [5, 5, 5, 15, 60, 240, 720, 1440]);
         assert_eq!(snapped(1441), 1440);
         assert_eq!(snapped(u64::MAX), 1440);
+    }
+
+    #[test]
+    fn seen_sale_and_deal_histories_are_bounded_to_the_current_lists() {
+        // L4: a sale key of a wishlist game that was removed (or bought) while on sale is
+        // dropped; a failed store's keys survive (fresh start: no restored rows).
+        let w = |id: &str| WishItem { store: "steam".into(), id: id.into(), name: id.into(), ..Default::default() };
+        let mut seen = HashSet::from(["steam:1".to_string(), "steam:gone".into(), "gog:9".into()]);
+        prune_sale_keys(&mut seen, &[w("1")], &HashMap::new());
+        assert_eq!(seen, HashSet::from(["steam:1".to_string()]));
+        let mut seen = HashSet::from(["steam:1".to_string(), "gog:9".into()]);
+        let errors = HashMap::from([("gog".to_string(), "HTTP 500".to_string())]);
+        prune_sale_keys(&mut seen, &[w("1")], &errors);
+        assert_eq!(seen, HashSet::from(["steam:1".to_string(), "gog:9".to_string()]));
+        // a deal that left the top 60 while still discounted is forgotten; a current one stays
+        let d = |id: &str, cut| Deal { id: id.into(), title: id.into(), cut, ..Default::default() };
+        let mut seen = HashSet::from(["a".to_string(), "gone".into()]);
+        prune_deal_ids(&mut seen, &[d("a", 90), d("b", 80)]);
+        assert_eq!(seen, HashSet::from(["a".to_string()]));
     }
 
     #[test]

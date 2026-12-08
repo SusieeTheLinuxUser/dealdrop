@@ -3,6 +3,7 @@
 //! `native` row for "gog" below).
 
 use serde::Serialize;
+use std::collections::HashMap;
 use url::Url;
 
 pub struct Opt {
@@ -71,9 +72,26 @@ pub struct StoreLaunchers {
 
 fn choice(o: &Opt) -> Choice { Choice { key: o.key, label: o.label } }
 
+/// `has_scheme` answers cached for this session. Each probe spawns a subprocess (in the
+/// Flatpak every probe goes through `flatpak-spawn --host`), so "open in app" clicks must not
+/// re-probe; `refresh_schemes` clears the cache (the `launchers` command does that when the UI
+/// asks, e.g. at startup and on Settings → Launchers).
+static SCHEMES: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
+
+pub fn refresh_schemes() { *SCHEMES.lock().unwrap() = None; }
+
+fn has_scheme_cached(scheme: &str) -> bool {
+    if let Some(m) = SCHEMES.lock().unwrap().as_ref() {
+        if let Some(v) = m.get(scheme) { return *v; }
+    }
+    let v = has_scheme(scheme);
+    SCHEMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(scheme.to_string(), v);
+    v
+}
+
 /// `pref`: "auto" | an option key | "browser".
 pub fn resolve(store: &str, pref: &str) -> StoreLaunchers {
-    resolve_with(store, pref, has_scheme)
+    resolve_with(store, pref, has_scheme_cached)
 }
 
 fn resolve_with<F>(store: &str, pref: &str, has_scheme: F) -> StoreLaunchers
@@ -233,6 +251,24 @@ mod tests {
         let u = |s: &str| Url::parse(s).unwrap();
         assert_eq!(link("steam", "native", &u("https://store.steampowered.com/app/"), None).unwrap(),
             "steam://openurl/https://store.steampowered.com/app/");
+    }
+
+    #[test]
+    fn scheme_answers_are_cached_per_session_until_refreshed() {
+        // The cache must return the same answer without re-probing, and refresh clears it.
+        // (Whatever the OS answers here, both reads must agree.)
+        super::refresh_schemes();
+        let a = super::has_scheme_cached("steam");
+        let b = super::has_scheme_cached("steam");
+        assert_eq!(a, b);
+        {
+            let c = super::SCHEMES.lock().unwrap();
+            assert_eq!(c.as_ref().and_then(|m| m.get("steam")), Some(&a));
+        }
+        super::refresh_schemes();
+        assert!(super::SCHEMES.lock().unwrap().is_none());
+        let c = super::has_scheme_cached("steam");
+        assert_eq!(c, a);
     }
 
     #[test]
