@@ -113,7 +113,8 @@ pub fn client() -> &'static reqwest::Client {
 }
 
 async fn send(req: reqwest::RequestBuilder) -> R<reqwest::Response> {
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    // without_url: the wishlist URL carries ?steamid=<id>, and errors reach "Copy error"
+    let res = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = res.status();
     if status.is_success() {
         Ok(res)
@@ -123,7 +124,7 @@ async fn send(req: reqwest::RequestBuilder) -> R<reqwest::Response> {
 }
 
 pub async fn get_json(url: &str) -> R<Value> {
-    send(client().get(url)).await?.json().await.map_err(|e| e.to_string())
+    send(client().get(url)).await?.json().await.map_err(|e| e.without_url().to_string())
 }
 
 async fn get_text_browser(url: &str) -> R<String> {
@@ -131,11 +132,11 @@ async fn get_text_browser(url: &str) -> R<String> {
         .await?
         .text()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.without_url().to_string())
 }
 
 pub async fn get_text(url: &str) -> R<String> {
-    send(client().get(url)).await?.text().await.map_err(|e| e.to_string())
+    send(client().get(url)).await?.text().await.map_err(|e| e.without_url().to_string())
 }
 
 // ─── App updates ──────────────────────────────────────────────────────────────
@@ -449,17 +450,26 @@ pub async fn steam_free_weekends() -> R<Vec<Free>> {
 /// Free weekends from a featuredcategories body fetched this poll (shared with sale detection).
 pub async fn steam_free_weekends_in(fdc: &Value) -> R<Vec<Free>> {
     let ids = steam_free_weekend_ids(fdc);
-    let names = if ids.is_empty() { HashMap::new() } else { steam_items(&ids).await.unwrap_or_default() };
-    Ok(ids.into_iter().map(|id| Free {
+    if ids.is_empty() { return Ok(vec![]) }
+    // A failed name lookup fails the whole source (the poll keeps the last good weekend list),
+    // so cards and notices always carry a real title.
+    let names = steam_items(&ids).await?;
+    Ok(free_weekend_cards(ids, &names))
+}
+
+/// One card per free-weekend appid. A name that didn't come back gets a unique per-app
+/// placeholder, so two weekends at once don't collapse into one card (dedupe is by title).
+fn free_weekend_cards(ids: Vec<String>, names: &HashMap<String, SteamItem>) -> Vec<Free> {
+    ids.into_iter().map(|id| Free {
         id: format!("steam-fw-{id}"),
-        title: names.get(&id).map(|n| n.name.clone()).unwrap_or_else(|| "Free weekend game".into()),
+        title: names.get(&id).map(|n| n.name.clone()).unwrap_or_else(|| format!("Free weekend (app {id})")),
         source: "steam".into(),
         url: format!("https://store.steampowered.com/app/{id}"),
         image: names.get(&id).map(|n| n.image.clone()).or_else(|| Some(steam_header(&id))),
         app_id: Some(id),
         kind: "weekend".into(),
         ..Default::default()
-    }).collect())
+    }).collect()
 }
 
 /// Appids of "Free Weekend" spotlights, plus legacy coming_soon items at 100% off; sorted, unique.
@@ -942,6 +952,31 @@ fn parse_cheapshark_stores(v: &Value) -> HashMap<String, String> {
         .collect()
 }
 
+/// CheapShark's store list barely changes, so it is cached for a day instead of being
+/// refetched every poll (each request spends the shared 429 budget). A failed or empty
+/// refresh keeps the last good map without touching its timestamp, so the next poll retries.
+static CS_STORES: std::sync::Mutex<Option<(u64, HashMap<String, String>)>> = std::sync::Mutex::new(None);
+const CS_STORES_TTL_SECS: u64 = 24 * 3600;
+
+/// Whether a store-list fetch from `at` is still fresh at `now`.
+fn stores_cache_fresh(at: u64, now: u64) -> bool { now.saturating_sub(at) < CS_STORES_TTL_SECS }
+
+/// The stores map, refreshed at most once a day; falls back to the last good map on a
+/// failed refresh (empty only when no fetch ever succeeded).
+pub async fn cheapshark_stores_cached() -> HashMap<String, String> {
+    let now = unix_secs();
+    if let Some((at, m)) = CS_STORES.lock().unwrap().as_ref() {
+        if stores_cache_fresh(*at, now) { return m.clone(); }
+    }
+    match cheapshark_stores().await {
+        m if !m.is_empty() => {
+            *CS_STORES.lock().unwrap() = Some((now, m.clone()));
+            m
+        }
+        _ => CS_STORES.lock().unwrap().as_ref().map_or_else(HashMap::new, |(_, m)| m.clone()),
+    }
+}
+
 /// No key needed: CheapShark aggregates ~30 stores and sorts by savings.
 pub async fn cheapshark_deals() -> R<Vec<Deal>> { Ok(cheapshark_deals_with_stores().await?.0) }
 
@@ -949,10 +984,15 @@ pub async fn cheapshark_deals() -> R<Vec<Deal>> { Ok(cheapshark_deals_with_store
 /// wishlist doesn't fetch CheapShark's store list a second time.
 pub async fn cheapshark_deals_with_stores() -> R<(Vec<Deal>, HashMap<String, String>)> {
     let (stores, body) = futures::join!(
-        cheapshark_stores(),
+        cheapshark_stores_cached(),
         cheapshark_get("https://www.cheapshark.com/api/1.0/deals?sortBy=Savings&onSale=1&pageSize=60&lowerPrice=1&metacritic=60&steamRating=70")
     );
     let body = body?;
+    if stores.is_empty() {
+        // No store names ever fetched: the caller keeps the previous poll's hot deals
+        // instead of every shop showing as "store".
+        return Err("CheapShark store list unavailable".into());
+    }
     let mut deals = parse_cheapshark_deals(&body, &stores)?;
     let game_by_deal = cheapshark_deals_by_game(&body);
     let (lowest, _) = cheapshark_games(game_by_deal.values().cloned()).await;
@@ -1189,7 +1229,7 @@ fn most_discounted(items: &[WishItem], keep: impl Fn(&WishItem) -> bool, cap: us
 /// Cheapest third-party price for one Steam game (wishlist detail panel).
 pub async fn cheapest_for_steam_app(app_id: &str) -> R<Option<Value>> {
     let url = format!("https://www.cheapshark.com/api/1.0/deals?steamAppID={}&pageSize=15", urlenc(app_id));
-    let (stores, deals) = futures::join!(cheapshark_stores(), cheapshark_json(&url));
+    let (stores, deals) = futures::join!(cheapshark_stores_cached(), cheapshark_json(&url));
     Ok(parse_cheapest_deal(&deals?, &stores))
 }
 
@@ -1351,7 +1391,7 @@ mod live {
             .into_iter().map(|(k, v)| (k, Some(v))).collect();
         let title_games: HashMap<String, Option<String>> = lookup(titles, |t| Box::pin(async move { cheapshark_game_for_title(&t).await })).await
             .into_iter().map(|(k, v)| (k, Some(v))).collect();
-        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &title_games).await.1;
+        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores_cached().await, &app_games, &title_games).await.1;
         let n = w.iter().filter(|i| i.cheapest.is_some()).count();
         println!("{} items, {} have a cheaper non-Steam offer, {} have a lowest-ever price, {} unanswered",
             w.len(), n, w.iter().filter(|i| i.lowest.is_some()).count(), unanswered.len());
@@ -1371,7 +1411,7 @@ mod live {
             ("620".to_string(), Some(cheapshark_game_for_appid("620").await.unwrap().expect("gameID for 620"))),
             ("400".to_string(), Some(cheapshark_game_for_appid("400").await.unwrap().expect("gameID for 400"))),
         ]);
-        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &HashMap::new()).await.1;
+        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores_cached().await, &app_games, &HashMap::new()).await.1;
         println!("{:?}", w.iter().map(|i| i.cheapest.as_ref().map(|c| (&c.store, c.price))).collect::<Vec<_>>());
         assert!(unanswered.is_empty());
         for i in &w {
@@ -2154,6 +2194,24 @@ pub(crate) mod unit {
     }
 
     #[test]
+    fn free_weekend_cards_get_unique_placeholder_titles_when_a_name_is_missing() {
+        // Two weekends at once while the name lookup only partly answered: both cards keep
+        // their own title (dedupe is by title), so neither collapses into the other and both
+        // can still notify.
+        let names = std::collections::HashMap::from([("313120".to_string(), super::SteamItem {
+            name: "Painkiller".into(), price: None, image: "img".into(),
+        })]);
+        let cards = super::free_weekend_cards(vec!["313120".into(), "42".into(), "999".into()], &names);
+        assert_eq!(cards.iter().map(|c| (c.id.as_str(), c.title.as_str())).collect::<Vec<_>>(), [
+            ("steam-fw-313120", "Painkiller"),
+            ("steam-fw-42", "Free weekend (app 42)"),
+            ("steam-fw-999", "Free weekend (app 999)"),
+        ]);
+        assert!(cards.iter().all(|c| c.app_id.is_some() && c.kind == "weekend" && c.url.contains("/app/")));
+        assert_eq!(super::free_weekend_cards(vec![], &names).len(), 0);
+    }
+
+    #[test]
     fn steam_wishlist_orders_ranked_then_newest() {
         use serde_json::json;
         let v = json!({"response": {"items": [
@@ -2215,7 +2273,6 @@ pub(crate) mod unit {
         assert_eq!(stores.len(), 2);
         assert_eq!(stores["25"], "Epic Games Store");
         assert!(super::parse_cheapshark_stores(&json!({"error": "rate limited"})).is_empty());
-
         let deals = json!([
             {"dealID":"steam1","storeID":"1","salePrice":"9.99","normalPrice":"19.99","savings":"50.025"},
             {"dealID":"free","storeID":"25","salePrice":"0.00","normalPrice":"19.99","savings":"100"},
@@ -2233,6 +2290,32 @@ pub(crate) mod unit {
         assert!(super::parse_cheapest_deal(&json!([deals[1]]), &stores).is_none());
         assert!(super::parse_cheapest_deal(&json!([]), &stores).is_none());
     }
+
+    #[test] fn store_list_cache_freshness_boundary() {
+        assert!(super::stores_cache_fresh(1000, 1000));
+        assert!(super::stores_cache_fresh(1000, 1000 + super::CS_STORES_TTL_SECS - 1));
+        assert!(!super::stores_cache_fresh(1000, 1000 + super::CS_STORES_TTL_SECS));
+        assert!(!super::stores_cache_fresh(1000, 1000 + 10 * super::CS_STORES_TTL_SECS));
+        // a fetch stamped in the future (clock skew) counts as fresh, never as stale
+        assert!(super::stores_cache_fresh(2000, 1000));
+    }
+
+    #[tokio::test] async fn reqwest_errors_never_carry_the_url_or_its_query() {
+        // Port 1 refuses the connection immediately, so this touches no external host.
+        // The query mimics the Steam wishlist URL: its steamid must not reach
+        // source_errors / the "Copy error" clipboard text.
+        let url = "https://127.0.0.1:1/x?steamid=76561198000000000";
+        for e in [
+            super::get_text(url).await.unwrap_err(),
+            super::get_json(url).await.unwrap_err(),
+            super::get_text_browser(url).await.unwrap_err(),
+        ] {
+            assert!(!e.contains("steamid"), "error leaked the query: {e}");
+            assert!(!e.contains("127.0.0.1"), "error leaked the host: {e}");
+            assert!(!e.contains(url), "error leaked the full url: {e}");
+        }
+    }
+
 
     #[test]
     fn cheapshark_lowest_skips_bad_entries() {
