@@ -1472,29 +1472,33 @@ fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
 /// `flatpak-spawn --host` needs the `org.freedesktop.Flatpak` talk permission the manifest already
 /// grants for launcher detection (`has_scheme`). `None` = open through the opener plugin as before
 /// (plain web links, or not a Flatpak).
+/// The `timeout` bounds the wait (`open_raw` runs on a runtime worker, and a launcher can keep the
+/// host's xdg-open alive for its whole lifetime): exit 124 means the hand-off is still in progress,
+/// not that it failed.
 #[cfg(any(target_os = "linux", test))]
 fn host_deep_link_cmd(url: &str, in_flatpak: bool) -> Option<std::process::Command> {
     if !in_flatpak { return None; }
     let scheme = url.split_once(':')?.0;
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") { return None; }
-    let mut cmd = std::process::Command::new("flatpak-spawn");
-    cmd.args(["--host", "xdg-open", url]);
+    let mut cmd = std::process::Command::new("timeout");
+    cmd.args(["-k", "1", "5", "flatpak-spawn", "--host", "xdg-open", url]);
     Some(cmd)
 }
 
 fn open_raw(app: &AppHandle, url: &str) -> bool {
     // A deep link in the Flatpak goes to the host's xdg-open, and its exit status is checked: a
     // failed hand-off is logged and reported as a failure so the caller can fall back to the
-    // browser instead of silently doing nothing.
+    // browser instead of silently doing nothing. A timeout (124) still means the launcher got the
+    // link and is starting, so it counts as opened.
     #[cfg(target_os = "linux")]
     if let Some(mut cmd) = host_deep_link_cmd(url, crate::update::in_flatpak()) {
         return match cmd.output() {
-            Ok(o) if o.status.success() => true,
+            Ok(o) if o.status.success() || o.status.code() == Some(124) => true,
             Ok(o) => {
                 eprintln!("[open] host xdg-open failed for {url}: {}", String::from_utf8_lossy(&o.stderr).trim());
                 false
             }
-            Err(e) => { eprintln!("[open] could not run flatpak-spawn --host xdg-open for {url}: {e}"); false }
+            Err(e) => { eprintln!("[open] could not run the host xdg-open for {url}: {e}"); false }
         };
     }
     app.opener().open_url(url, None::<&str>).is_ok()
@@ -2215,16 +2219,18 @@ mod tests {
     fn flatpak_deep_links_go_to_the_host_xdg_open_not_the_sandbox() {
         // In the Flatpak a custom-scheme link must be handed to the HOST's xdg-open, which resolves
         // the launcher's desktop entry; the sandbox's own xdg-open/gio cannot (and the portal is
-        // unreliable), so the opener plugin is only used for plain web links.
+        // unreliable), so the opener plugin is only used for plain web links. The wait is bounded
+        // by `timeout` because a launcher can keep the host's xdg-open alive for its lifetime.
         let args = |url: &str, in_flatpak: bool| -> Option<Vec<String>> {
             super::host_deep_link_cmd(url, in_flatpak).map(|mut c| {
-                assert_eq!(c.get_program(), "flatpak-spawn");
+                assert_eq!(c.get_program(), "timeout");
                 c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
             })
         };
         assert_eq!(args("com.epicgames.launcher://store/p/slug", true).unwrap(),
-            ["--host", "xdg-open", "com.epicgames.launcher://store/p/slug"]);
-        assert_eq!(args("steam://store/60", true).unwrap(), ["--host", "xdg-open", "steam://store/60"]);
+            ["-k", "1", "5", "flatpak-spawn", "--host", "xdg-open", "com.epicgames.launcher://store/p/slug"]);
+        assert_eq!(args("steam://store/60", true).unwrap(),
+            ["-k", "1", "5", "flatpak-spawn", "--host", "xdg-open", "steam://store/60"]);
         // web links keep going through the opener plugin (portal -> default browser)
         assert_eq!(args("https://store.epicgames.com/en-US/p/slug", true), None);
         assert_eq!(args("http://example.com/", true), None);
