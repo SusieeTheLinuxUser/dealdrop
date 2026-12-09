@@ -107,24 +107,41 @@ struct Db {
     cs_titles: HashMap<String, ProtonEntry>,
 }
 
-/// Seen free-giveaway ids → when each was last listed (ms). Old configs stored a plain array of
-/// ids (seen once); those load with `at = 0`, i.e. long unlisted, and age out unless relisted.
+/// When a seen free-giveaway id was last listed (`last`) and when it was first observed absent
+/// (`absent_since`, 0 while listed). The forget clock runs on CONFIRMED absence, so an
+/// unobserved polling gap (app closed for a month) does not count as time unlisted.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+struct SeenAt { last: u64, absent_since: u64 }
+
+/// Seen free-giveaway ids → last-seen / first-absent. Old configs stored a plain array of ids;
+/// those migrate with the current time as `last`, so they get the full grace period.
 #[derive(Serialize, Clone, Default)]
 #[serde(transparent)]
-struct SeenFreeIds(HashMap<String, u64>);
+struct SeenFreeIds(HashMap<String, SeenAt>);
 
 impl SeenFreeIds {
     fn contains(&self, id: &str) -> bool { self.0.contains_key(id) }
     fn is_empty(&self) -> bool { self.0.is_empty() }
     fn len(&self) -> usize { self.0.len() }
-    fn insert(&mut self, id: String, at: u64) { self.0.insert(id, at); }
+    fn insert(&mut self, id: String, at: SeenAt) { self.0.insert(id, at); }
+    /// The id is listed right now: refresh last-seen, clear the absence clock.
+    fn listed_now(&mut self, id: String, now: u64) { self.0.insert(id, SeenAt { last: now, absent_since: 0 }); }
 }
 
 impl<'de> Deserialize<'de> for SeenFreeIds {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let now = now_ms();
         Ok(SeenFreeIds(match Value::deserialize(d)? {
-            Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(|s| (s.to_string(), 0))).collect(),
-            Value::Object(m) => m.into_iter().filter_map(|(k, x)| x.as_u64().map(|t| (k, t))).collect(),
+            // legacy: a plain array of seen ids — migrated with the current time as last-seen
+            Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(|s| (s.to_string(), SeenAt { last: now, absent_since: 0 }))).collect(),
+            Value::Object(m) => m.into_iter().filter_map(|(k, x)| {
+                let at = match x {
+                    Value::Number(n) => SeenAt { last: n.as_u64()?, absent_since: 0 }, // older map form: id → last-seen ms
+                    Value::Array(a) if a.len() == 2 => SeenAt { last: a[0].as_u64()?, absent_since: a[1].as_u64()? },
+                    v => serde_json::from_value(v).ok()?,
+                };
+                Some((k, at))
+            }).collect(),
             _ => HashMap::new(),
         }))
     }
@@ -232,7 +249,12 @@ impl AppState {
             *self.save_error.lock().unwrap() = Some(msg);
             return;
         };
-        if self.last_saved.lock().unwrap().as_deref() == Some(text.as_str()) { return; }
+        if self.last_saved.lock().unwrap().as_deref() == Some(text.as_str()) {
+            // The file already holds exactly this config: a save_error left over from an
+            // intermediate failed write must not keep claiming the config isn't saved.
+            *self.save_error.lock().unwrap() = None;
+            return;
+        }
         let saved = write_config(&self.path, &text);
         if saved.is_ok() { *self.last_saved.lock().unwrap() = Some(text); }
         *self.save_error.lock().unwrap() = saved.err().map(|e| {
@@ -814,6 +836,17 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     if games_notify && settings.notify_free_game { notify_new_free(app, st, &fresh_games, unseen_games, &raw_free_games, false, &proton); }
     if weekends_notify && settings.notify_free_weekend { notify_new_free(app, st, &fresh_weekends, unseen_weekends, &raw_free_weekends, true, &proton); }
 
+    // Refresh the last-seen timestamps of every OBSERVED (successful source) id on EVERY poll —
+    // even when another source failed (its rows are restored, not observed) and even when no new
+    // ids arrive (notify_new_free returns early then). Only the deletion pass needs all sources.
+    {
+        let now = now_ms();
+        st.edit(|d| {
+            for (_, ok, list) in &src {
+                if *ok { for g in list { d.seen_free_ids.listed_now(g.id.clone(), now); } }
+            }
+        });
+    }
     // Prune the seen-id history once per poll, against both free lists together (see prune_seen_free).
     // Skipped when a free-game source failed this poll: with an empty previous snapshot its rows are
     // not restored, and pruning then could drop history the source would re-notify once it recovers.
@@ -827,7 +860,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
 
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
-    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
+    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, wishlist_private, &proton); }
     notify_targets(app, st, generation, &fresh, &cs_unanswered); // setting a target is the opt-in, so no extra toggle
     if settings.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
 
@@ -1066,7 +1099,7 @@ fn free_notice(fresh: &[&Free], weekend: bool, proton: &Proton) -> Option<Notice
 
 /// Record every listed game, hidden ones too, so unhiding one later does not announce it as new.
 fn remember_free(seen: &mut SeenFreeIds, games: &[Free], now: u64) {
-    for g in games { seen.insert(g.id.clone(), now); }
+    for g in games { seen.listed_now(g.id.clone(), now); }
 }
 
 /// Pruning threshold for the seen-id history, applied once per poll in `run_poll` against the
@@ -1080,12 +1113,16 @@ const SEEN_FREE_CAP: usize = 20_000;
 /// A seen free id not listed for this long is forgotten, so a giveaway that repeats under the
 /// same id months later (Epic re-runs, `steam-ftk-<appid>`, GamerPower ids) notifies again.
 const SEEN_FREE_FORGET_MS: u64 = 30 * 86_400_000;
-/// Prune once per poll against the combined live ids. The live ids' timestamps are refreshed
-/// FIRST, so a continuously listed game never ages out — otherwise its first-seen timestamp
-/// would survive 30 days and a single feed omission would prune it, making a relist notify again.
+/// Prune once per poll against the combined live ids. Live ids are refreshed first (a continuously
+/// listed game never ages out). For an absent id the forget clock starts at its FIRST observed
+/// absence (`absent_since`), not at its last-seen time — so a polling gap with no successful poll
+/// in between never counts as confirmed absence, and a one-poll omission cannot prune an id.
 fn prune_seen_free(seen: &mut SeenFreeIds, live: &HashSet<String>, now: u64) {
-    for id in live { seen.insert(id.clone(), now); }
-    seen.0.retain(|id, at| live.contains(id) || now.saturating_sub(*at) < SEEN_FREE_FORGET_MS);
+    for id in live { seen.listed_now(id.clone(), now); }
+    for (id, at) in seen.0.iter_mut() {
+        if !live.contains(id) && at.absent_since == 0 { at.absent_since = now; }
+    }
+    seen.0.retain(|id, at| live.contains(id) || now.saturating_sub(at.absent_since) < SEEN_FREE_FORGET_MS);
     if seen.len() > SEEN_FREE_CAP { seen.0.retain(|id, _| live.contains(id)); }
 }
 
@@ -1155,7 +1192,7 @@ fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u3
     for w in items { if discount(w) < 5 { seen.remove(&sale_key(w)); } }
 }
 
-fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, proton: &Proton) {
+fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, steam_private: bool, proton: &Proton) {
     // Check, notify and write under one lock: a poll from before an account change must neither notify nor record,
     // and a logout cannot slip in between the check and the notice.
     st.edit_at(Some(at), |d| {
@@ -1163,7 +1200,7 @@ fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], 
         let n = wishlist_notice(&fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, min_cut), proton);
         if let Some(n) = n { notify(app, &n.title, &n.body); }
         remember_wishlist(&mut d.seen_sale_ids, items, min_cut);
-        prune_sale_keys(&mut d.seen_sale_ids, listed, errors);
+        prune_sale_keys(&mut d.seen_sale_ids, listed, errors, steam_private);
     });
 }
 
@@ -1270,9 +1307,14 @@ fn remember_big_deals(seen: &mut HashSet<String>, deals: &[Deal], min_cut: u32) 
 /// sale key goes, so a relisted sale can notify again). Keys of stores that failed this poll are
 /// kept: their restored rows are listed, but on a fresh start there are none, and their history
 /// must survive the poll.
-fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &HashMap<String, String>) {
+/// `steam_private`: an empty Steam answer can mean a private wishlist, not an empty one —
+/// keep the remembered steam sale keys then, or unchanged discounted items would re-notify
+/// when the wishlist becomes visible again.
+fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &HashMap<String, String>, steam_private: bool) {
     let live: HashSet<String> = listed.iter().map(sale_key).collect();
-    seen.retain(|k| live.contains(k) || errors.keys().any(|s| k.starts_with(&format!("{s}:"))));
+    seen.retain(|k| live.contains(k)
+        || errors.keys().any(|s| k.starts_with(&format!("{s}:")))
+        || (steam_private && k.starts_with("steam:")));
 }
 
 /// Bound the seen-deal history to the current top list (called only when the deals fetch
@@ -2230,7 +2272,7 @@ mod tests {
     /// Seen free ids for tests: `at` = when each was last listed (ms).
     fn seen_free(ids: &[&str], at: u64) -> super::SeenFreeIds {
         let mut s = super::SeenFreeIds::default();
-        for id in ids { s.insert(id.to_string(), at); }
+        for id in ids { s.insert(id.to_string(), super::SeenAt { last: at, absent_since: 0 }); }
         s
     }
 
@@ -2359,7 +2401,7 @@ mod tests {
         let n = free_notice(&fresh, false, &super::Proton::default()).unwrap();
         assert_eq!(n.title, "2 free games available");
         assert_eq!(n.body, "Hades, Control");
-        for g in &fresh { seen.insert(g.id.clone(), 1); }
+        for g in &fresh { seen.insert(g.id.clone(), super::SeenAt { last: 1, absent_since: 0 }); }
         assert!(fresh_free(&games, &games, &seen, &[]).is_empty());
     }
 
@@ -2604,7 +2646,7 @@ mod tests {
         let live: HashSet<String> = games.iter().map(|g| g.id.clone()).collect();
         prune_seen_free(&mut seen, &live, now); // still listed: refreshed, not pruned
         assert!(seen.contains("epic-7"));
-        assert_eq!(seen.0.get("epic-7"), Some(&now));
+        assert_eq!(seen.0.get("epic-7"), Some(&super::SeenAt { last: now, absent_since: 0 }));
         // one omission poll: within the forget window, kept
         prune_seen_free(&mut seen, &HashSet::new(), now + day);
         assert!(seen.contains("epic-7"));
@@ -2620,20 +2662,23 @@ mod tests {
         let day = 86_400_000u64;
         let now = 100 * day;
         let games = [game("epic-7", "Hades", "epic", "free")];
-        let mut seen = seen_free(&[], 0);
-        remember_free(&mut seen, &games, now - 40 * day); // listed 40 days ago, now gone
         let live: HashSet<String> = HashSet::new();
-        prune_seen_free(&mut seen, &live, now);
-        assert!(seen.is_empty(), "unlisted for 40 days: forgotten");
-        // unlisted for 29 days: still remembered
+        // the forget clock runs on CONFIRMED absence: an id last listed 40 days ago but never
+        // observed absent before (e.g. the app was closed) starts the clock only now, so a
+        // polling gap alone never prunes it
         let mut seen = seen_free(&[], 0);
-        remember_free(&mut seen, &games, now - 29 * day);
-        prune_seen_free(&mut seen, &live, now);
+        remember_free(&mut seen, &games, now - 40 * day);
+        prune_seen_free(&mut seen, &live, now); // first observed absence: clock starts at `now`
+        assert!(seen.contains("epic-7"), "one omission poll must not forget it");
+        prune_seen_free(&mut seen, &live, now + 29 * day); // 29 days of confirmed absence
         assert!(seen.contains("epic-7"));
+        prune_seen_free(&mut seen, &live, now + 31 * day); // 31 days of confirmed absence: forgotten
+        assert!(seen.is_empty(), "unlisted for 30+ confirmed days: forgotten");
         // relisted after the forget: notifies again (fresh_free sees it as new)
         let mut seen = seen_free(&[], 0);
         remember_free(&mut seen, &games, now - 40 * day);
         prune_seen_free(&mut seen, &live, now);
+        prune_seen_free(&mut seen, &live, now + 31 * day);
         let fresh = fresh_free(&games, &games, &seen, &[]);
         assert_eq!(fresh.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-7"]);
         // a currently listed id is refreshed, not forgotten
@@ -2643,15 +2688,17 @@ mod tests {
         remember_free(&mut seen, &games, now);
         prune_seen_free(&mut seen, &live, now);
         assert!(seen.contains("epic-7"));
-        // old configs (plain array of ids) load with at = 0: forgotten unless relisted
+        // old configs (plain array of ids) migrate with the migration time as last-seen: they get
+        // the full grace period instead of timestamp 0
         let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": ["epic-7"]})).unwrap();
         assert!(db.seen_free_ids.contains("epic-7"));
-        let mut seen = db.seen_free_ids;
-        prune_seen_free(&mut seen, &HashSet::new(), now);
-        assert!(seen.is_empty());
-        // and the new map shape loads too
+        let migrated = db.seen_free_ids.0.get("epic-7").copied().unwrap();
+        assert!(migrated.last > 0 && migrated.absent_since == 0, "legacy ids migrate with now, not 0: {migrated:?}");
+        // the older map form (id → last-seen ms) and the current form (id → {last, absent_since}) load
         let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": {"epic-7": 123}})).unwrap();
-        assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&123));
+        assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&super::SeenAt { last: 123, absent_since: 0 }));
+        let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": {"epic-7": {"last": 5, "absent_since": 7}}})).unwrap();
+        assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&super::SeenAt { last: 5, absent_since: 7 }));
     }
 
     #[test]
@@ -3207,12 +3254,16 @@ mod tests {
         // dropped; a failed store's keys survive (fresh start: no restored rows).
         let w = |id: &str| WishItem { store: "steam".into(), id: id.into(), name: id.into(), ..Default::default() };
         let mut seen = HashSet::from(["steam:1".to_string(), "steam:gone".into(), "gog:9".into()]);
-        prune_sale_keys(&mut seen, &[w("1")], &HashMap::new());
+        prune_sale_keys(&mut seen, &[w("1")], &HashMap::new(), false);
         assert_eq!(seen, HashSet::from(["steam:1".to_string()]));
         let mut seen = HashSet::from(["steam:1".to_string(), "gog:9".into()]);
         let errors = HashMap::from([("gog".to_string(), "HTTP 500".to_string())]);
-        prune_sale_keys(&mut seen, &[w("1")], &errors);
+        prune_sale_keys(&mut seen, &[w("1")], &errors, false);
         assert_eq!(seen, HashSet::from(["steam:1".to_string(), "gog:9".to_string()]));
+        // a private Steam wishlist is an empty answer, not an empty wishlist: steam keys survive
+        let mut seen: HashSet<String> = ["steam:1".into(), "gog:2".into()].into();
+        prune_sale_keys(&mut seen, &[], &HashMap::new(), true);
+        assert_eq!(seen, HashSet::from(["steam:1".to_string()]));
         // a deal that left the top 60 while still discounted is forgotten; a current one stays
         let d = |id: &str, cut| Deal { id: id.into(), title: id.into(), cut, ..Default::default() };
         let mut seen = HashSet::from(["a".to_string(), "gone".into()]);
