@@ -77,15 +77,24 @@ fn choice(o: &Opt) -> Choice { Choice { key: o.key, label: o.label } }
 /// re-probe; `refresh_schemes` clears the cache (the `launchers` command does that when the UI
 /// asks, e.g. at startup and on Settings → Launchers).
 static SCHEMES: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
+/// Bumped by every refresh: a probe that started before a refresh must not write its (stale)
+/// answer into the refreshed cache.
+static SCHEMES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn refresh_schemes() { *SCHEMES.lock().unwrap() = None; }
+pub fn refresh_schemes() {
+    SCHEMES_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *SCHEMES.lock().unwrap() = None;
+}
 
 fn has_scheme_cached(scheme: &str) -> bool {
     if let Some(m) = SCHEMES.lock().unwrap().as_ref() {
         if let Some(v) = m.get(scheme) { return *v; }
     }
+    let gen = SCHEMES_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let v = has_scheme(scheme);
-    SCHEMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(scheme.to_string(), v);
+    let mut g = SCHEMES.lock().unwrap();
+    if gen != SCHEMES_GEN.load(std::sync::atomic::Ordering::SeqCst) { return v; } // refreshed meanwhile: discard
+    g.get_or_insert_with(HashMap::new).insert(scheme.to_string(), v);
     v
 }
 
