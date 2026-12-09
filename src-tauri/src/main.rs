@@ -358,10 +358,15 @@ async fn poll(app: &AppHandle) -> Snapshot {
             // Hand over the stored snapshot only when it was polled at the current account
             // generation; a sign-in that landed while the running poll was in flight left an
             // older one, and this caller must poll itself rather than return it as fresh.
-            let generation = st.account_generation.load(Ordering::SeqCst);
-            if let Some((sgen, s)) = st.snapshot.lock().unwrap().clone() {
-                if snapshot_is_current(Some(sgen), generation) { return s; }
-            }
+            // The generation is read under the snapshot lock: a sign-in bumps it (db lock)
+            // BEFORE clearing the store's rows (snapshot lock), so a cleared snapshot tagged
+            // with the old generation can never pass this check.
+            let current = {
+                let stored = st.snapshot.lock().unwrap();
+                let generation = st.account_generation.load(Ordering::SeqCst);
+                stored.as_ref().filter(|(sgen, _)| snapshot_is_current(Some(*sgen), generation)).map(|(_, s)| s.clone())
+            };
+            if let Some(s) = current { return s; }
             g
         }
     };
@@ -1239,11 +1244,16 @@ fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) {
 async fn fetch_data(app: AppHandle) -> Snapshot {
     let st = app.state::<AppState>();
     // Serve the stored snapshot only when it is from the current account generation (loadData
-    // right after a sign-in must not get the previous account's snapshot); otherwise poll.
-    let generation = st.account_generation.load(Ordering::SeqCst);
-    if let Some((sgen, s)) = st.snapshot.lock().unwrap().clone() {
-        if snapshot_is_current(Some(sgen), generation) { return s; }
-    }
+    // right after a sign-in must not get the previous account's snapshot, nor one with the
+    // signed-in store's rows already cleared); otherwise poll. The generation is read under
+    // the snapshot lock: a sign-in bumps it before clearing the rows, so the tag check cannot
+    // pass on a cleared snapshot.
+    let current = {
+        let stored = st.snapshot.lock().unwrap();
+        let generation = st.account_generation.load(Ordering::SeqCst);
+        stored.as_ref().filter(|(sgen, _)| snapshot_is_current(Some(*sgen), generation)).map(|(_, s)| s.clone())
+    };
+    if let Some(s) = current { return s; }
     poll(&app).await
 }
 
