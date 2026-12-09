@@ -1080,17 +1080,25 @@ pub fn cs_lookup_keys(items: &[WishItem]) -> (Vec<String>, Vec<String>) {
 /// Ok(None): CheapShark has no game for that appid.
 pub async fn cheapshark_game_for_appid(app_id: &str) -> R<Option<String>> {
     let v = cheapshark_json(&format!("https://www.cheapshark.com/api/1.0/games?steamAppID={}", urlenc(app_id))).await?;
-    Ok(game_id_of_first(&v))
+    game_id_of_first(&v)
 }
 
 /// CheapShark's gameID for one exact title (GOG/Epic wishlist items). Ok(None): no exact match.
 pub async fn cheapshark_game_for_title(title: &str) -> R<Option<String>> {
     let v = cheapshark_json(&format!("https://www.cheapshark.com/api/1.0/games?title={}&exact=1&limit=1", urlenc(title))).await?;
-    Ok(game_id_of_first(&v))
+    game_id_of_first(&v)
 }
 
-fn game_id_of_first(v: &Value) -> Option<String> {
-    s(&v.as_array()?.first()?["gameID"]).filter(|g| !g.is_empty())
+/// The gameID of a search answer's first entry. `Ok(None)` only for a list with no entries —
+/// a non-list body or an entry without a usable gameID is an `Err`, so a malformed response is
+/// retried later instead of being cached as a confident "no game".
+fn game_id_of_first(v: &Value) -> R<Option<String>> {
+    let arr = v.as_array().ok_or("CheapShark answer is not a list")?;
+    match arr.first() {
+        None => Ok(None),
+        Some(g) => s(&g["gameID"]).filter(|g| !g.is_empty()).map(Some)
+            .ok_or_else(|| "CheapShark answer entry has no usable gameID".to_string()),
+    }
 }
 
 /// Fill `cheapest`/`lowest` on wishlist items from CheapShark. Steam appids and non-Steam titles are
@@ -1098,31 +1106,40 @@ fn game_id_of_first(v: &Value) -> Option<String> {
 /// cached in Db; a cached `None` entry is a confident "no such game", not a miss), then the batched
 /// `games?ids=` lookup answers up to 25 games per request with each game's cheapest offer, all-time
 /// low and current deals — one pass covers everything.
-/// Err (once) when CheapShark rate-limited us, so the poll keeps the last good prices.
-/// Ok holds the items CheapShark gave no answer for (failed batch, game not in the answer, past the
-/// lookup caps, unknown store): the poll keeps their earlier offers instead of dropping them.
-/// A cached negative answer counts as answered — the game really has no CheapShark entry, so there
-/// is no cheaper offer and price targets may re-arm; only failed or deferred lookups stay protected.
+/// Returns the cooldown error (if CheapShark rate-limited this pass — report it once) and the
+/// indexes CheapShark gave no answer for. The poll keeps the last good offer only for those:
+/// batches that did answer keep their fresh offers even when a sibling batch was 429'd.
+/// A cached negative answer and rows past the lookup caps count as answered — the former really
+/// has no CheapShark entry, the latter are governed by their own-store price, so price targets on
+/// both may re-arm; only failed or deferred lookups stay unanswered (outage protection).
 /// `stores` is the CheapShark store list, fetched once per poll (hot deals fetched it too).
 pub async fn attach_cheapest_in(
     items: &mut [WishItem],
     stores: HashMap<String, String>,
     app_games: &HashMap<String, Option<String>>,
     title_games: &HashMap<String, Option<String>>,
-) -> R<Vec<usize>> {
+) -> (Option<String>, Vec<usize>) {
     // At most STEAM_LOOKUP_CAP Steam games (10 `games?ids=` batches) and TITLE_LOOKUP_CAP
     // title-matched ones, most discounted first — a huge wishlist fills in over a few polls (its
-    // gameIDs are cached) instead of drawing CheapShark 429s.
+    // gameIDs are cached) instead of drawing CheapShark 429s. Rows past the cap are "excluded":
+    // they count as answered (own-store price rules apply), they just get no third-party offer.
     let mut resolved: Vec<(usize, String)> = vec![];
     let mut no_game: Vec<usize> = vec![]; // confident "no such game": answered, no offer
-    for i in most_discounted(items, |w| w.app_id.is_some() && usd_priced(w), STEAM_LOOKUP_CAP) {
+    let mut excluded: Vec<usize> = vec![]; // past the lookup cap: answered, own-store rules
+    let app_all = most_discounted(items, |w| w.app_id.is_some() && usd_priced(w), usize::MAX);
+    let (app_sel, app_excl) = app_all.split_at(STEAM_LOOKUP_CAP.min(app_all.len()));
+    excluded.extend(app_excl.iter().copied());
+    for &i in app_sel {
         match items[i].app_id.as_deref().and_then(|a| app_games.get(a)) {
             Some(Some(g)) => resolved.push((i, g.clone())),
             Some(None) => no_game.push(i),
             None => {}
         }
     }
-    for i in most_discounted(items, |w| w.app_id.is_none() && usd_priced(w), TITLE_LOOKUP_CAP) {
+    let title_all = most_discounted(items, |w| w.app_id.is_none() && usd_priced(w), usize::MAX);
+    let (title_sel, title_excl) = title_all.split_at(TITLE_LOOKUP_CAP.min(title_all.len()));
+    excluded.extend(title_excl.iter().copied());
+    for &i in title_sel {
         match title_games.get(&norm_title(&items[i].name)) {
             Some(Some(g)) => resolved.push((i, g.clone())),
             Some(None) => no_game.push(i),
@@ -1132,7 +1149,9 @@ pub async fn attach_cheapest_in(
     let games = cheapshark_games_full(resolved.iter().map(|(_, g)| g.clone())).await;
     let mut answered = assign_cheapest(items, &resolved, &games, &stores);
     answered.extend(no_game);
-    cheapshark_blocked().map_or(Ok((0..items.len()).filter(|&i| !answered.contains(&i)).collect()), Err)
+    answered.extend(excluded);
+    let unanswered: Vec<usize> = (0..items.len()).filter(|&i| !answered.contains(&i)).collect();
+    (cheapshark_blocked(), unanswered)
 }
 
 /// Set `cheapest` (only when strictly cheaper than the store's own price, and only with a store name
@@ -1332,7 +1351,7 @@ mod live {
             .into_iter().map(|(k, v)| (k, Some(v))).collect();
         let title_games: HashMap<String, Option<String>> = lookup(titles, |t| Box::pin(async move { cheapshark_game_for_title(&t).await })).await
             .into_iter().map(|(k, v)| (k, Some(v))).collect();
-        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &title_games).await.unwrap();
+        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &title_games).await.1;
         let n = w.iter().filter(|i| i.cheapest.is_some()).count();
         println!("{} items, {} have a cheaper non-Steam offer, {} have a lowest-ever price, {} unanswered",
             w.len(), n, w.iter().filter(|i| i.lowest.is_some()).count(), unanswered.len());
@@ -1352,7 +1371,7 @@ mod live {
             ("620".to_string(), Some(cheapshark_game_for_appid("620").await.unwrap().expect("gameID for 620"))),
             ("400".to_string(), Some(cheapshark_game_for_appid("400").await.unwrap().expect("gameID for 400"))),
         ]);
-        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &HashMap::new()).await.unwrap();
+        let unanswered = attach_cheapest_in(&mut w, cheapshark_stores().await, &app_games, &HashMap::new()).await.1;
         println!("{:?}", w.iter().map(|i| i.cheapest.as_ref().map(|c| (&c.store, c.price))).collect::<Vec<_>>());
         assert!(unanswered.is_empty());
         for i in &w {
@@ -1908,6 +1927,34 @@ pub(crate) mod unit {
         assert!(answered.is_empty() && items[0].cheapest.is_none());
     }
 
+    #[test] fn malformed_gameid_answers_are_errors_not_confident_negatives() {
+        use serde_json::json;
+        // an empty list is a genuine "no match"; anything malformed is an Err so it is retried
+        // later instead of being cached as a confident "no game"
+        assert_eq!(super::game_id_of_first(&json!([])).unwrap(), None);
+        assert_eq!(super::game_id_of_first(&json!([{"gameID": "36"}])).unwrap().as_deref(), Some("36"));
+        assert!(super::game_id_of_first(&json!({"error": "x"})).is_err());
+        assert!(super::game_id_of_first(&json!([{}])).is_err());
+        assert!(super::game_id_of_first(&json!([{"gameID": ""}])).is_err());
+    }
+
+    #[tokio::test] async fn rows_past_the_lookup_cap_count_as_answered_not_unanswered() {
+        use super::{Price, WishItem};
+        use std::collections::HashMap;
+        // 251 eligible rows, no cached gameIDs: the first STEAM_LOOKUP_CAP get looked up (and are
+        // unanswered here — no batch answers), the rest are past the cap and must NOT be
+        // unanswered, so a price target on them re-arms on its own-store price; failed lookups
+        // stay protected. No resolved games: no request is made.
+        let mut items: Vec<WishItem> = (0..251).map(|i| WishItem {
+            app_id: Some(format!("{i}")), name: format!("G{i}"),
+            price_info: Some(Price { fin: 10.0, discount: 0, currency: Some("USD".into()), ..Default::default() }),
+            ..Default::default()
+        }).collect();
+        let (_, unanswered) = super::attach_cheapest_in(&mut items, HashMap::new(), &HashMap::new(), &HashMap::new()).await;
+        assert_eq!(unanswered.len(), super::STEAM_LOOKUP_CAP);
+        assert!(!unanswered.contains(&250), "the row past the cap counts as answered: {unanswered:?}");
+    }
+
     #[tokio::test] async fn a_cached_no_game_answer_counts_as_answered_not_unanswered() {
         use super::{Price, WishItem};
         use std::collections::HashMap;
@@ -1920,11 +1967,11 @@ pub(crate) mod unit {
             ..Default::default()
         }];
         let app_games: HashMap<String, Option<String>> = HashMap::from([("620".to_string(), None)]);
-        let unanswered = super::attach_cheapest_in(&mut items, HashMap::new(), &app_games, &HashMap::new()).await.unwrap();
+        let (_, unanswered) = super::attach_cheapest_in(&mut items, HashMap::new(), &app_games, &HashMap::new()).await;
         assert!(unanswered.is_empty(), "a cached no-game answer is an answer: {unanswered:?}");
         assert!(items[0].cheapest.is_none() && items[0].lowest.is_none());
         // an absent key (lookup failed or past the cap) is still unanswered
-        let unanswered = super::attach_cheapest_in(&mut items, HashMap::new(), &HashMap::new(), &HashMap::new()).await.unwrap();
+        let (_, unanswered) = super::attach_cheapest_in(&mut items, HashMap::new(), &HashMap::new(), &HashMap::new()).await;
         assert_eq!(unanswered, vec![0]);
     }
 

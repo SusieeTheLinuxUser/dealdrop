@@ -414,17 +414,6 @@ fn answered_rows(items: &[WishItem], errors: &HashMap<String, String>) -> Vec<Wi
     items.iter().filter(|w| !errors.contains_key(&w.store)).cloned().collect()
 }
 
-/// CheapShark was unavailable: keep each item's last cheaper offer (if still cheaper) and lowest-ever price.
-fn keep_prices(items: &mut [WishItem], prev: &[WishItem]) {
-    let old: HashMap<(&str, &str), &WishItem> = prev.iter().map(|p| ((p.store.as_str(), p.id.as_str()), p)).collect();
-    for w in items {
-        let Some(&p) = old.get(&(w.store.as_str(), w.id.as_str())) else { continue };
-        let fin = w.price_info.as_ref().map(|x| x.fin);
-        w.cheapest = p.cheapest.clone().filter(|c| fin.is_some_and(|fin| c.price + 0.005 < fin));
-        w.lowest = p.lowest;
-    }
-}
-
 /// CheapShark gave no answer for the `unanswered` items this poll (a failed request, or past the lookup cap):
 /// keep the last cheaper offer while the store's own price is unchanged, so one bad poll neither
 /// hides it nor re-arms its price target (which would notify again on the next good poll).
@@ -717,23 +706,20 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let (app_games, title_games) = cs_res;
     let (ids, tiers) = proton_res;
     let proton = Proton { tiers, ids };
-    let attach_res = attach_cheapest_in(&mut wishlist, cs_stores, &app_games, &title_games).await;
+    let (cs_err, unanswered) = attach_cheapest_in(&mut wishlist, cs_stores, &app_games, &title_games).await;
 
     // Sale keys of the items CheapShark gave no answer for this poll: a price target on them must
     // not re-arm — the poll right after a restart or sign-in has no last-good offer to carry, and
-    // re-arming would notify again once CheapShark answers.
-    let cs_unanswered: HashSet<String> = match &attach_res {
-        Ok(unanswered) => {
-            let keys = unanswered.iter().map(|&i| sale_key(&wishlist[i])).collect();
-            carry_cheapest(&mut wishlist, &prev.wishlist, unanswered);
-            keys
-        }
-        Err(e) => {
-            eprintln!("[wishlist prices] {e}");
-            source_errors.lock().unwrap().extend(price_failure(&e, deals_error.as_deref()));
-            keep_prices(&mut wishlist, &prev.wishlist);
-            wishlist.iter().map(sale_key).collect() // the whole price pass failed
-        }
+    // re-arming would notify again once CheapShark answers. Batches that DID answer keep their
+    // fresh offers even when a sibling batch hit the 429 cooldown (reported once via cs_err).
+    if let Some(e) = &cs_err {
+        eprintln!("[wishlist prices] {e}");
+        source_errors.lock().unwrap().extend(price_failure(e, deals_error.as_deref()));
+    }
+    let cs_unanswered: HashSet<String> = {
+        let keys = unanswered.iter().map(|&i| sale_key(&wishlist[i])).collect();
+        carry_cheapest(&mut wishlist, &prev.wishlist, &unanswered);
+        keys
     };
 
     // First-run seeding is per source: on a fresh install each source's ids are recorded silently
@@ -744,8 +730,22 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // free-game alerts can name the tier.)
     let had_errors = *free_failed.lock().unwrap();
     let legacy = st.read(|d| legacy_priming(d.primed, d.seen_free_ids.len(), d.primed_sources.len()));
+    let primed_before = st.read(|d| d.primed_sources.clone());
     let plan_src: Vec<(&str, bool)> = src.iter().map(|(n, ok, _)| (*n, *ok)).collect();
-    let (to_seed, games_notify, weekends_notify) = priming_plan(legacy, &st.read(|d| d.primed_sources.clone()), &plan_src);
+    let (to_seed, games_notify, weekends_notify) = priming_plan(legacy, &primed_before, &plan_src);
+    // Fresh candidates are computed against the seen ids as they were BEFORE this poll's seeding,
+    // and only from sources seeded before this poll: a source's first success seeds silently and
+    // must not suppress a giveaway an already-seeded source also lists (its raw id would land in
+    // seen_free_ids and hide the row from fresh_free).
+    let seeded_before = |g: &Free| legacy || primed_before.contains(&g.source);
+    let (fresh_games, unseen_games) = st.read(|d| (
+        fresh_free(&free_games, &raw_free_games, &d.seen_free_ids, &d.settings.hidden).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>(),
+        raw_free_games.iter().any(|r| !d.seen_free_ids.contains(&r.id)),
+    ));
+    let (fresh_weekends, unseen_weekends) = st.read(|d| (
+        fresh_free(&free_weekends, &raw_free_weekends, &d.seen_free_ids, &d.settings.hidden).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>(),
+        raw_free_weekends.iter().any(|r| !d.seen_free_ids.contains(&r.id)),
+    ));
     if legacy && st.read(|d| !d.primed || d.primed_sources.len() < src.len()) {
         st.edit(|d| { d.primed = true; for (n, _, _) in &src { d.primed_sources.insert(n.to_string()); } });
     } else if !to_seed.is_empty() {
@@ -758,8 +758,8 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
             }
         });
     }
-    if games_notify && settings.notify_free_game { notify_new_free(app, st, &free_games, &raw_free_games, false, &proton); }
-    if weekends_notify && settings.notify_free_weekend { notify_new_free(app, st, &free_weekends, &raw_free_weekends, true, &proton); }
+    if games_notify && settings.notify_free_game { notify_new_free(app, st, &fresh_games, unseen_games, &raw_free_games, false, &proton); }
+    if weekends_notify && settings.notify_free_weekend { notify_new_free(app, st, &fresh_weekends, unseen_weekends, &raw_free_weekends, true, &proton); }
 
     // Prune the seen-id history once per poll, against both free lists together (see prune_seen_free).
     // Skipped when a free-game source failed this poll: with an empty previous snapshot its rows are
@@ -1018,22 +1018,21 @@ fn remember_free(seen: &mut HashSet<String>, games: &[Free]) {
 /// Pruning threshold for the seen-id history, applied once per poll in `run_poll` against the
 /// combined giveaway + weekend ids (pruning inside each `notify_new_free` call would drop the
 /// other list's still-listed ids and re-notify them). It is a threshold, not a hard cap: a current
-/// feed larger than this keeps all of its own ids. Past it only still-listed ids are kept, so
-/// config.json stays bounded — and a game that delists and much later relists may notify again.
+/// feed larger than this keeps all of its own ids. Past it only still-listed ids are kept — and a
+/// game that delists and much later relists may notify again. Pruning is skipped while any
+/// free-game source fails, so during an outage the history can grow past the cap until a fully
+/// successful poll prunes it back.
 const SEEN_FREE_CAP: usize = 20_000;
 fn prune_seen_free(seen: &mut HashSet<String>, live: &HashSet<String>) {
     if seen.len() > SEEN_FREE_CAP { seen.retain(|id| live.contains(id)); }
 }
 
-fn notify_new_free(app: &AppHandle, st: &AppState, games: &[Free], raw: &[Free], weekend: bool, proton: &Proton) {
-    let (fresh, unseen) = st.read(|d| {
-        let fresh = fresh_free(games, raw, &d.seen_free_ids, &d.settings.hidden);
-        let unseen = raw.iter().any(|r| !d.seen_free_ids.contains(&r.id));
-        (fresh, unseen)
-    });
+/// Record this poll's raw ids (hidden ones too) and notify about the fresh rows the caller
+/// computed against the pre-seed seen set (see run_poll).
+fn notify_new_free(app: &AppHandle, st: &AppState, fresh: &[&Free], unseen: bool, raw: &[Free], weekend: bool, proton: &Proton) {
     if !unseen { return; }
     st.edit(|d| remember_free(&mut d.seen_free_ids, raw));
-    if let Some(n) = free_notice(&fresh, weekend, proton) { notify(app, &n.title, &n.body); }
+    if let Some(n) = free_notice(fresh, weekend, proton) { notify(app, &n.title, &n.body); }
 }
 
 fn discount(w: &WishItem) -> u32 { w.price_info.as_ref().map_or(0, |p| p.discount) }
@@ -1272,13 +1271,18 @@ fn steam_signed_in(d: &mut Db, id: String, name: String, avatar: Option<String>)
 
 fn forget_sales(seen: &mut HashSet<String>, store: &str) { seen.retain(|k| !k.starts_with(&format!("{store}:"))); }
 
-/// After a sign-in, keep the last good snapshot (free games, deals, sales, the other stores'
-/// wishlists) — only the signed-in store's wishlist rows go. A failed poll right after the
-/// sign-in then still has last-good data to fall back to, and price targets keep their fired
-/// state instead of re-arming on an empty previous snapshot. A fresh poll fills the new
-/// account's rows.
-fn signin_cleared_snapshot(st: &AppState, store: &str) {
-    if let Some((_, s)) = st.snapshot.lock().unwrap().as_mut() {
+/// After a sign-in/sign-out, keep the last good snapshot (free games, deals, sales, the other
+/// stores' wishlists) — only the changed store's wishlist rows go. A failed poll right after the
+/// change then still has last-good data to fall back to, and price targets keep their fired
+/// state instead of re-arming on an empty previous snapshot. A fresh poll fills the new rows.
+/// The account-generation bump and the row removal happen in ONE step under the snapshot lock
+/// (lock order: snapshot → db; no code path takes them in the opposite order), so a poll that
+/// reads the new generation can never clone a previous snapshot that still holds the old
+/// account's rows for that store.
+fn account_changed_snapshot(st: &AppState, store: &str, edit: impl FnOnce(&mut Db)) {
+    let mut snap = st.snapshot.lock().unwrap();
+    st.edit(|d| { edit(d); st.account_generation.fetch_add(1, Ordering::SeqCst); });
+    if let Some((_, s)) = snap.as_mut() {
         s.wishlist.retain(|w| w.store != store);
         s.wishlist_private = false;
     }
@@ -1289,8 +1293,7 @@ async fn steam_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let id = stores::steam_login(&app).await?;
     let (name, avatar) = steam_profile(&id).await;
-    st.edit(|d| { steam_signed_in(d, id, name, avatar); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    signin_cleared_snapshot(&st, "steam");
+    account_changed_snapshot(&st, "steam", |d| steam_signed_in(d, id, name, avatar));
     let a = app.clone();
     tauri::async_runtime::spawn(async move { poll(&a).await; });
     Ok(accounts(&st))
@@ -1300,8 +1303,7 @@ async fn steam_login(app: AppHandle) -> Result<Accounts, String> {
 async fn gog_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let t = stores::gog_login(&app).await?;
-    st.edit(|d| { d.gog = Some(t); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    signin_cleared_snapshot(&st, "gog");
+    account_changed_snapshot(&st, "gog", |d| d.gog = Some(t));
     let a = app.clone();
     tauri::async_runtime::spawn(async move { poll(&a).await; });
     Ok(accounts(&st))
@@ -1311,8 +1313,7 @@ async fn gog_login(app: AppHandle) -> Result<Accounts, String> {
 async fn epic_login(app: AppHandle) -> Result<Accounts, String> {
     let st = app.state::<AppState>();
     let t = stores::epic_login(&app).await?;
-    st.edit(|d| { d.epic = Some(t); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    signin_cleared_snapshot(&st, "epic");
+    account_changed_snapshot(&st, "epic", |d| d.epic = Some(t));
     let a = app.clone();
     tauri::async_runtime::spawn(async move { poll(&a).await; });
     Ok(accounts(&st))
@@ -1331,8 +1332,7 @@ fn signed_out(d: &mut Db, store: &str) {
 
 #[tauri::command]
 fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
-    st.edit(|d| { signed_out(d, &store); st.account_generation.fetch_add(1, Ordering::SeqCst); });
-    if let Some((_, s)) = st.snapshot.lock().unwrap().as_mut() { s.wishlist.retain(|w| w.store != store); }
+    account_changed_snapshot(&st, &store, |d| signed_out(d, &store));
     // the store's sale count leaves the tray now, not at the next poll
     refresh_tray(&app);
     accounts(&st)
@@ -1628,7 +1628,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, keep_prices, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -2078,6 +2078,29 @@ mod tests {
     }
 
     #[test]
+    fn a_newly_seeded_source_does_not_suppress_a_seeded_sources_giveaway() {
+        // epic seeded in an earlier poll; gamerpower succeeds for the first time now and lists a
+        // giveaway epic also lists. The seed records gamerpower's raw id, but the notification
+        // candidates were computed against the PRE-seed seen set and only from sources seeded
+        // before this poll — so epic's row is still fresh and notifies.
+        let epic_row = game("epic-1", "Hades", "epic", "free");
+        let gp_row = game("gp-1", "Hades", "gamerpower", "free");
+        let raw = vec![epic_row.clone(), gp_row];
+        let deduped = super::dedupe_free(raw.clone()); // keeps epic's row
+        let seen: HashSet<String> = ["epic-0".into()].into(); // epic seeded before; gp-1 unseen
+        let primed_before: HashSet<String> = ["epic".into()].into();
+        let legacy = false;
+        let seeded_before = |g: &super::Free| legacy || primed_before.contains(&g.source);
+        let fresh = super::fresh_free(&deduped, &raw, &seen, &[]).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "epic-1");
+        // a giveaway ONLY on the newly-seeded source stays silent (but its id gets recorded)
+        let only_gp = vec![game("gp-2", "Control", "gamerpower", "free")];
+        let fresh_gp = super::fresh_free(&only_gp, &only_gp, &seen, &[]).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>();
+        assert!(fresh_gp.is_empty());
+    }
+
+    #[test]
     fn partial_per_source_seeding_does_not_count_as_legacy() {
         // multi-poll regression: on a fresh install epic seeds on poll 1 while gamerpower is down;
         // the seen ids that leaves behind must NOT flip the next poll into legacy mode — otherwise
@@ -2127,22 +2150,6 @@ mod tests {
         assert_eq!(wishlist_notice(&[&bare], &super::Proton::default()).unwrap().body, "50% off on Epic Games");
         let priced = WishItem { price_info: Some(Price { discount: 50, formatted: Some("$4.99".into()), ..Default::default() }), ..bare };
         assert_eq!(wishlist_notice(&[&priced], &super::Proton::default()).unwrap().body, "50% off — now $4.99 on Epic Games");
-    }
-
-    #[test]
-    fn keep_prices_restores_last_good_cheapshark_data() {
-        let cheap = |price| Some(super::Cheapest { store: "GMG".into(), price, url: String::new() });
-        let mut old = vec![wish("1", "A", Some(50)), wish("2", "B", Some(50)), wish("3", "C", Some(0))];
-        old[0].cheapest = cheap(3.0); old[0].lowest = Some(2.5);
-        old[1].cheapest = cheap(3.0);
-        let mut now = vec![wish("1", "A", Some(50)), wish("2", "B", Some(50)), wish("9", "New", Some(10))];
-        now[0].price_info.as_mut().unwrap().fin = 5.0;
-        now[1].price_info.as_mut().unwrap().fin = 2.0; // now cheaper on its own store than the old offer
-        keep_prices(&mut now, &old);
-        assert_eq!(now[0].cheapest.as_ref().map(|c| c.price), Some(3.0));
-        assert_eq!(now[0].lowest, Some(2.5));
-        assert!(now[1].cheapest.is_none());
-        assert!(now[2].cheapest.is_none() && now[2].lowest.is_none());
     }
 
     #[test]
@@ -3050,19 +3057,25 @@ mod tests {
     }
 
     #[test]
-    fn a_carried_offer_must_be_strictly_cheaper_with_a_half_cent_of_slack() {
+    fn a_carried_offer_needs_an_unanswered_row_and_an_unchanged_own_price() {
         use super::Cheapest;
         let offer = Cheapest { store: "GMG".into(), price: 9.996, url: String::new() };
         let mut old = vec![wish("1", "A", Some(0))];
         old[0].cheapest = Some(offer.clone());
         old[0].price_info.as_mut().unwrap().fin = 10.0;
-        let mut now = vec![wish("1", "A", Some(0))];
-        now[0].price_info.as_mut().unwrap().fin = 10.0;
-        keep_prices(&mut now, &old);
-        assert!(now[0].cheapest.is_none(), "9.996 is not cheaper than 10.00 (0.4¢, within the slack)");
-        now[0].price_info.as_mut().unwrap().fin = 10.01;
-        keep_prices(&mut now, &old);
+        let now_at = |fin: f64| { let mut w = vec![wish("1", "A", Some(0))]; w[0].price_info.as_mut().unwrap().fin = fin; w };
+        // unanswered this poll, own price unchanged: the last offer is carried
+        let mut now = now_at(10.0);
+        carry_cheapest(&mut now, &old, &[0]);
         assert_eq!(now[0].cheapest.as_ref().map(|c| c.price), Some(9.996));
+        // own price moved: no carry (the store's own price is fresh, an old offer must not outlive it)
+        let mut now = now_at(12.0);
+        carry_cheapest(&mut now, &old, &[0]);
+        assert!(now[0].cheapest.is_none());
+        // answered this poll: the fresh (empty) offer wins, nothing is carried
+        let mut now = now_at(10.0);
+        carry_cheapest(&mut now, &old, &[]);
+        assert!(now[0].cheapest.is_none());
     }
 
     #[test]
