@@ -1465,7 +1465,40 @@ fn logout(app: AppHandle, st: State<AppState>, store: String) -> Accounts {
     accounts(&st)
 }
 
-fn open_raw(app: &AppHandle, url: &str) -> bool { app.opener().open_url(url, None::<&str>).is_ok() }
+/// Inside the Flatpak a deep link (any non-web scheme, e.g. `com.epicgames.launcher://…`) must be
+/// opened by the HOST's `xdg-open`: the sandbox's own `xdg-open`/`gio` cannot resolve the scheme's
+/// handler (the sandbox's mime caches know nothing about the host's launchers), so the link only
+/// reaches the launcher through the OpenURI portal — which may show a chooser or fail silently.
+/// `flatpak-spawn --host` needs the `org.freedesktop.Flatpak` talk permission the manifest already
+/// grants for launcher detection (`has_scheme`). `None` = open through the opener plugin as before
+/// (plain web links, or not a Flatpak).
+#[cfg(any(target_os = "linux", test))]
+fn host_deep_link_cmd(url: &str, in_flatpak: bool) -> Option<std::process::Command> {
+    if !in_flatpak { return None; }
+    let scheme = url.split_once(':')?.0;
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") { return None; }
+    let mut cmd = std::process::Command::new("flatpak-spawn");
+    cmd.args(["--host", "xdg-open", url]);
+    Some(cmd)
+}
+
+fn open_raw(app: &AppHandle, url: &str) -> bool {
+    // A deep link in the Flatpak goes to the host's xdg-open, and its exit status is checked: a
+    // failed hand-off is logged and reported as a failure so the caller can fall back to the
+    // browser instead of silently doing nothing.
+    #[cfg(target_os = "linux")]
+    if let Some(mut cmd) = host_deep_link_cmd(url, crate::update::in_flatpak()) {
+        return match cmd.output() {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                eprintln!("[open] host xdg-open failed for {url}: {}", String::from_utf8_lossy(&o.stderr).trim());
+                false
+            }
+            Err(e) => { eprintln!("[open] could not run flatpak-spawn --host xdg-open for {url}: {e}"); false }
+        };
+    }
+    app.opener().open_url(url, None::<&str>).is_ok()
+}
 
 /// Only plain `https` links to a real hostname: no other schemes (file:, javascript:, custom),
 /// no embedded credentials (`https://steampowered.com@evil.example`), no IP literals or localhost.
@@ -1517,8 +1550,12 @@ async fn open_in_app(app: AppHandle, store: String, url: String, id: Option<Stri
     let store2 = store.clone();
     let chosen = tauri::async_runtime::spawn_blocking(move || launchers::resolve(&store2, &pref).chosen)
         .await.ok().flatten();
-    chosen.and_then(|c| launchers::link(&store, c.key, &parsed, id.as_deref()))
-        .is_some_and(|l| open_raw(&app, &l))
+    let had_launcher = chosen.is_some();
+    let link = chosen.and_then(|c| launchers::link(&store, c.key, &parsed, id.as_deref()));
+    if had_launcher && link.is_none() {
+        eprintln!("[open] {store} launcher is installed but {url} has no deep link, opening the browser");
+    }
+    link.is_some_and(|l| open_raw(&app, &l))
         || open_raw(&app, parsed.as_str())
 }
 
@@ -1534,10 +1571,16 @@ async fn open_deal_in_app(app: AppHandle, store: String, title: String, fallback
         .await.ok().flatten();
     if let Some(chosen) = chosen {
         let target = match store.as_str() {
-            "gog" => sources::gog_product_for_title(&title).await.ok().flatten().map(|id|
-                ("https://www.gog.com/".into(), Some(id))),
-            "epic" => stores::epic_product_for_title(&title).await.ok().flatten().map(|slug|
-                (format!("https://store.epicgames.com/en-US/p/{slug}"), None)),
+            // A failed lookup must not be silent: the deal then opens in the browser instead of
+            // the launcher, and the log says why.
+            "gog" => match sources::gog_product_for_title(&title).await {
+                Ok(v) => v.map(|id| ("https://www.gog.com/".into(), Some(id))),
+                Err(e) => { eprintln!("[open deal] GOG lookup for {title:?} failed, opening the browser link: {e}"); None }
+            },
+            "epic" => match stores::epic_product_for_title(&title).await {
+                Ok(v) => v.map(|slug| (format!("https://store.epicgames.com/en-US/p/{slug}"), None)),
+                Err(e) => { eprintln!("[open deal] Epic lookup for {title:?} failed, opening the browser link: {e}"); None }
+            },
             _ => None,
         };
         if let Some((url, id)) = target {
@@ -2166,6 +2209,30 @@ mod tests {
                     "https://local%68ost/", "https:\\\\localhost\\x", "https://LOCALHOST/"] {
             assert!(safe_https(bad).is_none(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn flatpak_deep_links_go_to_the_host_xdg_open_not_the_sandbox() {
+        // In the Flatpak a custom-scheme link must be handed to the HOST's xdg-open, which resolves
+        // the launcher's desktop entry; the sandbox's own xdg-open/gio cannot (and the portal is
+        // unreliable), so the opener plugin is only used for plain web links.
+        let args = |url: &str, in_flatpak: bool| -> Option<Vec<String>> {
+            super::host_deep_link_cmd(url, in_flatpak).map(|mut c| {
+                assert_eq!(c.get_program(), "flatpak-spawn");
+                c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+            })
+        };
+        assert_eq!(args("com.epicgames.launcher://store/p/slug", true).unwrap(),
+            ["--host", "xdg-open", "com.epicgames.launcher://store/p/slug"]);
+        assert_eq!(args("steam://store/60", true).unwrap(), ["--host", "xdg-open", "steam://store/60"]);
+        // web links keep going through the opener plugin (portal -> default browser)
+        assert_eq!(args("https://store.epicgames.com/en-US/p/slug", true), None);
+        assert_eq!(args("http://example.com/", true), None);
+        assert_eq!(args("HTTPS://EXAMPLE.COM/", true), None);
+        // outside the Flatpak nothing changes, and a scheme-less string is not a deep link
+        assert_eq!(args("com.epicgames.launcher://store/p/slug", false), None);
+        assert_eq!(args("steam://store/60", false), None);
+        assert_eq!(args("no-scheme-here", true), None);
     }
 
     #[test]
