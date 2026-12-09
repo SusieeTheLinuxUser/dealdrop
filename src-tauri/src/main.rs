@@ -1080,7 +1080,11 @@ const SEEN_FREE_CAP: usize = 20_000;
 /// A seen free id not listed for this long is forgotten, so a giveaway that repeats under the
 /// same id months later (Epic re-runs, `steam-ftk-<appid>`, GamerPower ids) notifies again.
 const SEEN_FREE_FORGET_MS: u64 = 30 * 86_400_000;
+/// Prune once per poll against the combined live ids. The live ids' timestamps are refreshed
+/// FIRST, so a continuously listed game never ages out — otherwise its first-seen timestamp
+/// would survive 30 days and a single feed omission would prune it, making a relist notify again.
 fn prune_seen_free(seen: &mut SeenFreeIds, live: &HashSet<String>, now: u64) {
+    for id in live { seen.insert(id.clone(), now); }
     seen.0.retain(|id, at| live.contains(id) || now.saturating_sub(*at) < SEEN_FREE_FORGET_MS);
     if seen.len() > SEEN_FREE_CAP { seen.0.retain(|id, _| live.contains(id)); }
 }
@@ -2585,6 +2589,28 @@ mod tests {
         let live: HashSet<String> = big.iter().map(|g| g.id.clone()).collect();
         prune_seen_free(&mut seen, &live, now);
         assert_eq!(seen.len(), super::SEEN_FREE_CAP + 10);
+    }
+
+    #[test]
+    fn a_continuously_listed_free_id_never_ages_out() {
+        // macroscope on #48: live ids' timestamps must be refreshed before pruning; a game listed
+        // every poll kept its first-seen timestamp, so after 30 days one feed omission pruned it
+        // and a relist would notify again.
+        let day = 86_400_000u64;
+        let now = 100 * day;
+        let games = [game("epic-7", "Hades", "epic", "free")];
+        let mut seen = seen_free(&[], 0);
+        remember_free(&mut seen, &games, now - 40 * day); // first seen 40 days ago
+        let live: HashSet<String> = games.iter().map(|g| g.id.clone()).collect();
+        prune_seen_free(&mut seen, &live, now); // still listed: refreshed, not pruned
+        assert!(seen.contains("epic-7"));
+        assert_eq!(seen.0.get("epic-7"), Some(&now));
+        // one omission poll: within the forget window, kept
+        prune_seen_free(&mut seen, &HashSet::new(), now + day);
+        assert!(seen.contains("epic-7"));
+        // unlisted for 30+ days: forgotten, so a much later relist notifies again
+        prune_seen_free(&mut seen, &HashSet::new(), now + 31 * day);
+        assert!(!seen.contains("epic-7"));
     }
 
     #[test]
