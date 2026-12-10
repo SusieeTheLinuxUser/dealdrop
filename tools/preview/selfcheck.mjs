@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -382,6 +382,21 @@ assert.equal(h.urlOnStoreDomain('steam', 'https://notsteampowered.com/app/60'), 
 assert.equal(h.urlOnStoreDomain('steam', 'not a url'), false)
 assert.equal(h.urlOnStoreDomain('steam', ''), false)
 assert.equal(h.urlOnStoreDomain('steam', undefined), false)
+// how a card opens in its store's launcher: store-domain URLs deep-link directly, off-domain ones
+// (a GamerPower card links to gamerpower.com even for an Epic giveaway) go via the title/app-id lookup
+assert.equal(JSON.stringify(h.cardLauncherOpen('epic', 'https://store.epicgames.com/en-US/p/wondering-heart', null, 'Wondering Heart')),
+  JSON.stringify({ key: 'epic', cmd: 'openInApp', args: ['epic', 'https://store.epicgames.com/en-US/p/wondering-heart', null] }))
+assert.equal(JSON.stringify(h.cardLauncherOpen('epic', 'https://www.gamerpower.com/open/wondering-heart-epic-games-giveaway', null, 'Wondering Heart')),
+  JSON.stringify({ key: 'epic', cmd: 'openDealInApp', args: ['epic', 'Wondering Heart', 'https://www.gamerpower.com/open/wondering-heart-epic-games-giveaway'] }))
+assert.equal(JSON.stringify(h.cardLauncherOpen('Epic Games', 'https://www.gamerpower.com/open/x', null, 'X')),
+  JSON.stringify({ key: 'epic', cmd: 'openDealInApp', args: ['epic', 'X', 'https://www.gamerpower.com/open/x'] }))
+assert.equal(JSON.stringify(h.cardLauncherOpen('gog', 'https://www.gamerpower.com/open/x', null, 'X')),
+  JSON.stringify({ key: 'gog', cmd: 'openDealInApp', args: ['gog', 'X', 'https://www.gamerpower.com/open/x'] }))
+assert.equal(JSON.stringify(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/hades', '1145360', 'Hades')),
+  JSON.stringify({ key: 'steam', cmd: 'openSteam', args: ['1145360'] }))
+assert.equal(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/x', null, 'X'), null)
+assert.equal(h.cardLauncherOpen('other', 'https://www.gamerpower.com/open/ttpk', null, 'TTPK (Stove)'), null)
+assert.equal(h.cardLauncherOpen('epic', 'not a url', null, 'X')?.cmd, 'openDealInApp')
 assert.equal(h.srcIcon('steam'), '🎮')
 assert.equal(h.srcIcon('epic'), '🕹️')
 assert.equal(h.srcIcon('gog'), '⚔️')

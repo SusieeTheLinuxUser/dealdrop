@@ -407,9 +407,10 @@ function storeKeyFor (store) {
   return ['steam', 'gog', 'epic'].find(key => value.includes(key)) ?? value
 }
 const gameStoreName = store => ({steam:'Steam', gog:'GOG', epic:'Epic Games'}[String(store ?? '').toLowerCase()] ?? String(store ?? 'Store'))
-// The launcher backend only acts on the store's own domain (launchers.rs), so the app
-// button is offered only when the card's URL is on it: a GamerPower card links to
-// gamerpower.com, and its "Steam app" button would just open the browser anyway.
+// The launcher backend only deep-links URLs on the store's own domain (launchers.rs), so a card
+// whose URL is there opens via openInApp. An off-domain link — a GamerPower card points at
+// gamerpower.com even when the giveaway is on Epic — goes through openDealInApp instead, which
+// looks the product up by title (Epic/GOG) or opens Steam by app id, and falls back to the browser.
 const STORE_DOMAINS = { steam: ['steampowered.com', 'steamcommunity.com'], gog: ['gog.com'], epic: ['epicgames.com'] }
 const urlOnStoreDomain = (store, url) => {
   const domains = STORE_DOMAINS[storeKeyFor(store)]
@@ -418,6 +419,14 @@ const urlOnStoreDomain = (store, url) => {
     const host = new URL(url).hostname
     return domains.some(d => host === d || host.endsWith('.' + d))
   } catch { return false }
+}
+// How a card opens in its store's launcher, or null when no launcher can open it.
+const cardLauncherOpen = (store, url, id, title) => {
+  const key = storeKeyFor(store)
+  if (urlOnStoreDomain(key, url)) return { key, cmd: 'openInApp', args: [key, url, id] }
+  if (key === 'steam' && id) return { key, cmd: 'openSteam', args: [id] }
+  if (key === 'epic' || key === 'gog') return { key, cmd: 'openDealInApp', args: [key, title, url] }
+  return null
 }
 const hasAccount = () => Object.values(state.accounts).some(Boolean)
 const onSaleItems = () => state.wishlist.filter(w => (w.priceInfo?.discount ?? 0) >= 20)
@@ -672,12 +681,17 @@ function startRefreshAgeTimer () {
 function makeCardActions (store, url, id, title) {
   const wrap     = document.createElement('div')
   wrap.className = 'card-actions'
-  const ch = urlOnStoreDomain(store, url) ? launcherOf(store) : null
+  const open = cardLauncherOpen(store, url, id, title)
+  const ch = open ? launcherOf(open.key) : null
   if (ch) {
     const appBtn = document.createElement('button')
     appBtn.type = 'button'; appBtn.className = 'card-btn steam-btn'; appBtn.title = `Open in ${ch.label}`; appBtn.textContent = ch.label
     appBtn.setAttribute('aria-label', `Open ${title} in ${ch.label}`)
-    appBtn.addEventListener('click', e => { e.stopPropagation(); window.api.openInApp(store, url, id) })
+    appBtn.addEventListener('click', e => {
+      e.stopPropagation()
+      if (open.cmd === 'openSteam') return openSteam(open.args[0])
+      window.api[open.cmd](...open.args)
+    })
     wrap.append(appBtn)
   }
   const webBtn = document.createElement('button')
