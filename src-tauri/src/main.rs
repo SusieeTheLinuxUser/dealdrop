@@ -1492,12 +1492,13 @@ fn open_raw(app: &AppHandle, url: &str) -> bool {
     // link and is starting, so it counts as opened.
     #[cfg(target_os = "linux")]
     if let Some(mut cmd) = host_deep_link_cmd(url, crate::update::in_flatpak()) {
-        return match cmd.output() {
-            Ok(o) if o.status.success() || o.status.code() == Some(124) => true,
-            Ok(o) => {
-                eprintln!("[open] host xdg-open failed for {url}: {}", String::from_utf8_lossy(&o.stderr).trim());
-                false
-            }
+        // `status()` with null stdio, not `output()`: a launcher started by xdg-open inherits the
+        // forwarded pipes and would hold them open (blocking us) long after `timeout` exits.
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        return match cmd.status() {
+            Ok(s) if s.success() || s.code() == Some(124) => true,
+            Ok(s) => { eprintln!("[open] host xdg-open failed for {url}: {s}"); false }
             Err(e) => { eprintln!("[open] could not run the host xdg-open for {url}: {e}"); false }
         };
     }
