@@ -421,11 +421,16 @@ const urlOnStoreDomain = (store, url) => {
   } catch { return false }
 }
 // How a card opens in its store's launcher, or null when no launcher can open it.
-const cardLauncherOpen = (store, url, id, title) => {
+// How a card opens in its store's launcher, or null when no launcher can open it. `type` is the
+// item's kind ("free"/"upcoming"/"weekend"/"loot").
+const cardLauncherOpen = (store, url, id, title, type) => {
   const key = storeKeyFor(store)
   if (urlOnStoreDomain(key, url)) return { key, cmd: 'openInApp', args: [key, url, id] }
-  // off-domain links: Steam by app id (numeric only — a sale card's opaque deal id is not one),
-  // Epic/GOG by the title lookup in open_deal_in_app
+  // Off-domain links (a GamerPower card points at gamerpower.com even for an Epic giveaway) are
+  // full games only: a loot/DLC giveaway's cleaned title is the base game's, so the title lookup
+  // would open the wrong product. Steam by app id (numeric only — a sale card's opaque deal id
+  // is not one), Epic/GOG via the title lookup in open_deal_in_app.
+  if (type === 'loot') return null
   if (key === 'steam' && id != null && /^\d+$/.test(String(id).trim())) return { key, cmd: 'openSteam', args: [String(id).trim()] }
   if (key === 'epic' || key === 'gog') return { key, cmd: 'openDealInApp', args: [key, title, url] }
   return null
@@ -680,10 +685,10 @@ function startRefreshAgeTimer () {
 
 // Buttons: "<Store> app" only when that launcher is installed (the backend falls back
 // to the browser anyway), plus Browser.
-function makeCardActions (store, url, id, title) {
+function makeCardActions (store, url, id, title, type) {
   const wrap     = document.createElement('div')
   wrap.className = 'card-actions'
-  const open = cardLauncherOpen(store, url, id, title)
+  const open = cardLauncherOpen(store, url, id, title, type)
   const ch = open ? launcherOf(open.key) : null
   if (ch) {
     const appBtn = document.createElement('button')
@@ -1293,7 +1298,7 @@ function makeFreeCard (g, tagClass, tagText, claimable = false, hideable = true)
       </div>
     </div></div>`
   card.appendChild(makeCardOpenButton(g.source, g.url, g.title, [g.endDate && endDateLabel(g.endDate), protonText(g.appId, g.title), claimed && 'Claimed'].filter(Boolean).join('. ')))
-  const actions = makeCardActions(g.source, g.url, g.appId, g.title)
+  const actions = makeCardActions(g.source, g.url, g.appId, g.title, g.type)
   if (hideable) actions.appendChild(makeHideButton(g.title))
   card.appendChild(actions)
   if (claimable) card.appendChild(makeClaimButton(g, claimed))
