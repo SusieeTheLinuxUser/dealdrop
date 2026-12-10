@@ -399,6 +399,11 @@ assert.equal(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/x', nu
 assert.equal(h.cardLauncherOpen('steam', 'https://www.cheapshark.com/redirect?dealID=AbC', 'AbC', 'Hades'), null)
 assert.equal(h.cardLauncherOpen('other', 'https://www.gamerpower.com/open/ttpk', null, 'TTPK (Stove)'), null)
 assert.equal(h.cardLauncherOpen('epic', 'not a url', null, 'X')?.cmd, 'openDealInApp')
+// a loot/DLC giveaway's cleaned title is the base game's: no launcher button off-domain, only Browser
+assert.equal(h.cardLauncherOpen('epic', 'https://www.gamerpower.com/open/foo-dlc', null, 'Foo', 'loot'), null)
+assert.equal(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/foo-dlc', '1145360', 'Foo', 'loot'), null)
+assert.equal(JSON.stringify(h.cardLauncherOpen('epic', 'https://www.gamerpower.com/open/foo', null, 'Foo', 'free')),
+  JSON.stringify({ key: 'epic', cmd: 'openDealInApp', args: ['epic', 'Foo', 'https://www.gamerpower.com/open/foo'] }))
 assert.equal(h.srcIcon('steam'), '🎮')
 assert.equal(h.srcIcon('epic'), '🕹️')
 assert.equal(h.srcIcon('gog'), '⚔️')
