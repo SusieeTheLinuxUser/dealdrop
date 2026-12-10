@@ -310,6 +310,24 @@ fn with_count(label: &str, n: usize) -> String {
     if n > 0 { format!("{label} ({n})") } else { label.into() }
 }
 
+/// Where the tray icon PNG goes in a Flatpak, if anywhere. The panel reads the file by the path the
+/// StatusNotifierItem reports, and tray-icon >= 0.27 canonicalizes this dir before reporting it:
+/// in the sandbox `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is a symlink to `/run/flatpak`, so the
+/// reported `/run/flatpak/app/<id>/...` path does not exist on the host and the panel shows no icon
+/// (the v0.10.6 missing-tray-icon regression; before 0.27 the path was passed through unchanged).
+/// The manifest's `--filesystem=xdg-data/<id>:create` bind-mounts that dir at the same path on both
+/// sides, so it survives canonicalization. `None` outside a Flatpak: tray-icon's default
+/// `$XDG_RUNTIME_DIR/tray-icon` is already a host-visible path there.
+fn tray_icon_temp_dir(in_flatpak: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if !in_flatpak { return None; }
+    // XDG_DATA_HOME is the host dir here (update::use_host_dirs repointed it before the tray builds).
+    let data = match env("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(env("HOME")?).join(".local/share"),
+    };
+    Some(data.join(update::APP_ID).join("tray-icon"))
+}
+
 /// Show the latest snapshot's counts in the tray. Queued on the main thread, which runs callers in
 /// order and reads the snapshot only then, so a slower caller can't put older counts back (a poll
 /// that finished just before a sign-out). No lock is held across the tray calls, which wait for the
@@ -1755,9 +1773,10 @@ fn main() {
             ])?;
             app.manage(items);
             let mut tray = TrayIconBuilder::with_id("main");
-            // The tray host reads the icon file by path: in a Flatpak only $XDG_RUNTIME_DIR/app/<id> is shared with it.
-            if let (true, Some(run)) = (update::in_flatpak(), std::env::var_os("XDG_RUNTIME_DIR")) {
-                tray = tray.temp_dir_path(PathBuf::from(run).join("app").join(update::APP_ID).join("tray-icon"));
+            // The tray host reads the icon file by the path the item reports (IconThemePath); in a
+            // Flatpak that must be a host-visible one (see tray_icon_temp_dir).
+            if let Some(dir) = tray_icon_temp_dir(update::in_flatpak(), |k| std::env::var_os(k)) {
+                tray = tray.temp_dir_path(dir);
             }
             tray.icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("DealDrop")
@@ -1814,7 +1833,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, prune_sale_keys, prune_deal_ids, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, prune_sale_keys, prune_deal_ids, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_icon_temp_dir, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -1835,6 +1854,30 @@ mod tests {
         assert!(free_notice(&[], true, &proton).is_none());
         assert!(wishlist_notice(&[], &proton).is_none());
         assert!(target_notice(&[]).is_none());
+    }
+
+    #[test]
+    fn tray_icon_temp_dir_is_a_host_shared_path_only_in_a_flatpak() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        let env = |k: &str| match k {
+            "XDG_DATA_HOME" => Some(OsString::from("/home/u/.local/share")),
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        };
+        // in the Flatpak the icon goes under the xdg-data dir the manifest shares with the host at
+        // the same path (tray-icon canonicalizes it, and $XDG_RUNTIME_DIR resolves to the
+        // sandbox-only /run/flatpak there), never under /run/...
+        assert_eq!(tray_icon_temp_dir(true, env), Some(PathBuf::from("/home/u/.local/share/com.dealdrop.desktop/tray-icon")));
+        // outside a Flatpak tray-icon's default $XDG_RUNTIME_DIR/tray-icon is host-visible already
+        assert_eq!(tray_icon_temp_dir(false, env), None);
+        // no XDG_DATA_HOME: fall back to $HOME/.local/share; an empty one is ignored too
+        let home_only = |k: &str| match k { "HOME" => Some(OsString::from("/home/u")), _ => None };
+        assert_eq!(tray_icon_temp_dir(true, home_only), Some(PathBuf::from("/home/u/.local/share/com.dealdrop.desktop/tray-icon")));
+        let empty_data = |k: &str| match k { "XDG_DATA_HOME" => Some(OsString::from("")), "HOME" => Some(OsString::from("/home/u")), _ => None };
+        assert_eq!(tray_icon_temp_dir(true, empty_data), Some(PathBuf::from("/home/u/.local/share/com.dealdrop.desktop/tray-icon")));
+        // no HOME at all either: no override, tray-icon picks its default
+        assert_eq!(tray_icon_temp_dir(true, |_| None), None);
     }
 
     #[test]
