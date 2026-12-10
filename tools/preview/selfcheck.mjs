@@ -395,6 +395,8 @@ assert.equal(JSON.stringify(h.cardLauncherOpen('gog', 'https://www.gamerpower.co
 assert.equal(JSON.stringify(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/hades', '1145360', 'Hades')),
   JSON.stringify({ key: 'steam', cmd: 'openSteam', args: ['1145360'] }))
 assert.equal(h.cardLauncherOpen('steam', 'https://www.gamerpower.com/open/x', null, 'X'), null)
+// an opaque deal id is not a Steam app id: no Steam button for it
+assert.equal(h.cardLauncherOpen('steam', 'https://www.cheapshark.com/redirect?dealID=AbC', 'AbC', 'Hades'), null)
 assert.equal(h.cardLauncherOpen('other', 'https://www.gamerpower.com/open/ttpk', null, 'TTPK (Stove)'), null)
 assert.equal(h.cardLauncherOpen('epic', 'not a url', null, 'X')?.cmd, 'openDealInApp')
 assert.equal(h.srcIcon('steam'), '🎮')

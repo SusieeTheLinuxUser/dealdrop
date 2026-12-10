@@ -424,7 +424,9 @@ const urlOnStoreDomain = (store, url) => {
 const cardLauncherOpen = (store, url, id, title) => {
   const key = storeKeyFor(store)
   if (urlOnStoreDomain(key, url)) return { key, cmd: 'openInApp', args: [key, url, id] }
-  if (key === 'steam' && id) return { key, cmd: 'openSteam', args: [id] }
+  // off-domain links: Steam by app id (numeric only — a sale card's opaque deal id is not one),
+  // Epic/GOG by the title lookup in open_deal_in_app
+  if (key === 'steam' && id != null && /^\d+$/.test(String(id).trim())) return { key, cmd: 'openSteam', args: [String(id).trim()] }
   if (key === 'epic' || key === 'gog') return { key, cmd: 'openDealInApp', args: [key, title, url] }
   return null
 }
