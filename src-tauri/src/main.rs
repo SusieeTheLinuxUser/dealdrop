@@ -1778,7 +1778,7 @@ fn main() {
             if let Some(dir) = tray_icon_temp_dir(update::in_flatpak(), |k| std::env::var_os(k)) {
                 tray = tray.temp_dir_path(dir);
             }
-            tray.icon(app.default_window_icon().cloned().ok_or("no icon")?)
+            let tray_build = tray.icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("DealDrop")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1799,7 +1799,13 @@ fn main() {
                         }
                     }
                 })
-                .build(app)?;
+                .build(app);
+            // A tray that cannot be created (e.g. its icon dir is not writable) must not stop
+            // startup; a --hidden login start would be unreachable without it, so show the window.
+            if let Err(e) = tray_build {
+                eprintln!("[tray] {e}; starting without a tray icon");
+                if std::env::args().any(|a| a == autostart::HIDDEN) { show_main(app.handle()); }
+            }
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
