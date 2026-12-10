@@ -2,6 +2,9 @@
 
 All notable changes to DealDrop are documented in this file.
 
+## [v0.10.6] - 2026-12-10
+- Fixed: Linux Flatpak: a deal's **open in app** button now opens the store's launcher (Epic Games Launcher, Steam, GOG Galaxy) when it is installed, instead of silently ending up on the store website in the browser. The deep link is handed to the host's `xdg-open`, whose exit status is now checked, and a failed hand-off falls back to the browser.
+
 ## [v0.10.5] - 2026-11-15
 - Linux: DealDrop now has its own signed Flatpak repository, so `flatpak update` and Discover / GNOME Software can keep it up to date (see the README for how to add it).
 - A copy installed from that repository no longer shows the in-app **Update** button; About says to use `flatpak update` or your software center instead.

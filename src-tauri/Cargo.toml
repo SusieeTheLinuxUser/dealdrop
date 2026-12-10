@@ -1,6 +1,6 @@
 [package]
 name = "dealdrop"
-version = "0.10.5"
+version = "0.10.6"
 description = "Game sale, giveaway & wishlist notifier"
 edition = "2021"
 license = "MIT"
