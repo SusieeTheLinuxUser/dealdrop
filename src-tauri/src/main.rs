@@ -84,6 +84,8 @@ struct Db {
     sale_off_polls: u64,
     /// Start date ("2026-12-17") of the sale we already sent the day-before heads-up for.
     last_sale_soon_key: Option<String>,
+    /// Saved as `seenFreeIds` (id array) + `seenFreeAt` (timestamps), see `SeenFreeIds`.
+    #[serde(flatten)]
     seen_free_ids: SeenFreeIds,
     seen_sale_ids: HashSet<String>,
     seen_deal_ids: HashSet<String>,
@@ -113,11 +115,33 @@ struct Db {
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
 struct SeenAt { last: u64, absent_since: u64 }
 
-/// Seen free-giveaway ids → last-seen / first-absent. Old configs stored a plain array of ids;
-/// those migrate with the current time as `last`, so they get the full grace period.
-#[derive(Serialize, Clone, Default)]
-#[serde(transparent)]
+/// Seen free-giveaway ids → last-seen / first-absent. Saved as two config keys so v0.10.5 can
+/// still read the file after a downgrade: `seenFreeIds` stays a plain id array (all v0.10.5
+/// reads) and the timestamps go under `seenFreeAt` (v0.10.5 ignores it). Ids without a
+/// timestamp (v0.10.5 configs) load with the current time as `last`, so they get the full grace
+/// period; an object `seenFreeIds` (pre-release 0.10.6 dev builds) still loads.
+#[derive(Clone, Default)]
 struct SeenFreeIds(HashMap<String, SeenAt>);
+
+impl Serialize for SeenFreeIds {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // sorted, so identical state gives identical text (`last_saved` skips the write)
+        let at: std::collections::BTreeMap<&String, &SeenAt> = self.0.iter().collect();
+        let mut m = s.serialize_map(Some(2))?;
+        m.serialize_entry("seenFreeIds", &at.keys().collect::<Vec<_>>())?;
+        m.serialize_entry("seenFreeAt", &at)?;
+        m.end()
+    }
+}
+
+fn seen_at(v: Value) -> Option<SeenAt> {
+    match v {
+        Value::Number(n) => Some(SeenAt { last: n.as_u64()?, absent_since: 0 }), // older map form: id → last-seen ms
+        Value::Array(a) if a.len() == 2 => Some(SeenAt { last: a[0].as_u64()?, absent_since: a[1].as_u64()? }),
+        v => serde_json::from_value(v).ok(),
+    }
+}
 
 impl SeenFreeIds {
     fn contains(&self, id: &str) -> bool { self.0.contains_key(id) }
@@ -130,20 +154,22 @@ impl SeenFreeIds {
 
 impl<'de> Deserialize<'de> for SeenFreeIds {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Raw { #[serde(rename = "seenFreeIds")] ids: Value, #[serde(rename = "seenFreeAt")] at: Value }
+        let raw = Raw::deserialize(d)?;
         let now = now_ms();
-        Ok(SeenFreeIds(match Value::deserialize(d)? {
-            // legacy: a plain array of seen ids — migrated with the current time as last-seen
+        let mut out: HashMap<String, SeenAt> = match raw.ids {
+            // a plain array of seen ids — timestamps (if any) come from seenFreeAt below
             Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(|s| (s.to_string(), SeenAt { last: now, absent_since: 0 }))).collect(),
-            Value::Object(m) => m.into_iter().filter_map(|(k, x)| {
-                let at = match x {
-                    Value::Number(n) => SeenAt { last: n.as_u64()?, absent_since: 0 }, // older map form: id → last-seen ms
-                    Value::Array(a) if a.len() == 2 => SeenAt { last: a[0].as_u64()?, absent_since: a[1].as_u64()? },
-                    v => serde_json::from_value(v).ok()?,
-                };
-                Some((k, at))
-            }).collect(),
+            Value::Object(m) => m.into_iter().filter_map(|(k, x)| Some((k, seen_at(x)?))).collect(),
             _ => HashMap::new(),
-        }))
+        };
+        // only for ids still in the array: one v0.10.5 dropped after a downgrade stays dropped
+        if let Value::Object(m) = raw.at {
+            for (k, x) in m { if let (Some(slot), Some(at)) = (out.get_mut(&k), seen_at(x)) { *slot = at; } }
+        }
+        Ok(SeenFreeIds(out))
     }
 }
 
@@ -829,7 +855,9 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     // and only from sources seeded before this poll: a source's first success seeds silently and
     // must not suppress a giveaway an already-seeded source also lists (its raw id would land in
     // seen_free_ids and hide the row from fresh_free).
-    let seeded_before = |g: &Free| legacy || primed_before.contains(&g.source);
+    // Decided by FETCHER, not by `Free.source` (the store platform: a GamerPower row says "gog"/"other").
+    let seeded_keys = seeded_free_keys(legacy, &primed_before, &src);
+    let seeded_before = |g: &Free| seeded_keys.contains(&free_key(g));
     let (fresh_games, unseen_games) = st.read(|d| (
         fresh_free(&free_games, &raw_free_games, &d.seen_free_ids, &d.settings.hidden).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>(),
         raw_free_games.iter().any(|r| !d.seen_free_ids.contains(&r.id)),
@@ -878,7 +906,7 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
 
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
-    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, wishlist_private, &proton); }
+    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
     notify_targets(app, st, generation, &fresh, &cs_unanswered); // setting a target is the opt-in, so no extra toggle
     if settings.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
 
@@ -1096,6 +1124,13 @@ fn normalize_hidden(hidden: Vec<String>) -> Vec<String> {
 }
 
 /// Already notified when `seen` has the id of any raw (pre-dedupe) row for the same game, from any source.
+/// `free_key`s of the rows listed by fetchers that had seeded before this poll (every fetcher on a
+/// legacy config): only those may notify. A deduped row matches by key, so it counts when ANY
+/// seeded fetcher lists the same game.
+fn seeded_free_keys(legacy: bool, primed_before: &HashSet<String>, src: &[(&str, bool, Vec<Free>)]) -> HashSet<String> {
+    src.iter().filter(|(n, _, _)| legacy || primed_before.contains(*n)).flat_map(|(_, _, l)| l.iter().map(free_key)).collect()
+}
+
 fn fresh_free<'a>(items: &'a [Free], raw: &[Free], seen: &SeenFreeIds, hidden: &[String]) -> Vec<&'a Free> {
     items.iter().filter(|g| !raw.iter().any(|r| free_key(r) == free_key(g) && seen.contains(&r.id)) && !is_hidden(hidden, &g.title)).collect()
 }
@@ -1210,7 +1245,7 @@ fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u3
     for w in items { if discount(w) < 5 { seen.remove(&sale_key(w)); } }
 }
 
-fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, steam_private: bool, proton: &Proton) {
+fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, proton: &Proton) {
     // Check, notify and write under one lock: a poll from before an account change must neither notify nor record,
     // and a logout cannot slip in between the check and the notice.
     st.edit_at(Some(at), |d| {
@@ -1218,7 +1253,7 @@ fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], 
         let n = wishlist_notice(&fresh_wishlist(items, &d.seen_sale_ids, &d.settings.hidden, min_cut), proton);
         if let Some(n) = n { notify(app, &n.title, &n.body); }
         remember_wishlist(&mut d.seen_sale_ids, items, min_cut);
-        prune_sale_keys(&mut d.seen_sale_ids, listed, errors, steam_private);
+        prune_sale_keys(&mut d.seen_sale_ids, listed, errors);
     });
 }
 
@@ -1324,15 +1359,14 @@ fn remember_big_deals(seen: &mut HashSet<String>, deals: &[Deal], min_cut: u32) 
 /// Bound the seen-sale history to the currently listed rows (a removed/bought wishlist game's
 /// sale key goes, so a relisted sale can notify again). Keys of stores that failed this poll are
 /// kept: their restored rows are listed, but on a fresh start there are none, and their history
-/// must survive the poll.
-/// `steam_private`: an empty Steam answer can mean a private wishlist, not an empty one —
-/// keep the remembered steam sale keys then, or unchanged discounted items would re-notify
-/// when the wishlist becomes visible again.
-fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &HashMap<String, String>, steam_private: bool) {
+/// must survive the poll. Keys of stores that listed no rows at all are kept too: an empty OK
+/// answer (a private Steam wishlist, private game details, a flaky empty reply) is not an empty
+/// wishlist, and dropping the keys would re-notify unchanged sales once the rows come back.
+fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &HashMap<String, String>) {
     let live: HashSet<String> = listed.iter().map(sale_key).collect();
     seen.retain(|k| live.contains(k)
         || errors.keys().any(|s| k.starts_with(&format!("{s}:")))
-        || (steam_private && k.starts_with("steam:")));
+        || !listed.iter().any(|w| k.starts_with(&format!("{}:", w.store))));
 }
 
 /// Bound the seen-deal history to the current top list (called only when the deals fetch
@@ -2344,21 +2378,31 @@ mod tests {
         // giveaway epic also lists. The seed records gamerpower's raw id, but the notification
         // candidates were computed against the PRE-seed seen set and only from sources seeded
         // before this poll — so epic's row is still fresh and notifies.
+        // `Free.source` is the store platform the parsers set ("epic"/"gog"/"other" for GamerPower
+        // rows), not the fetcher name, so seeding is decided by fetcher (`seeded_free_keys`).
         let epic_row = game("epic-1", "Hades", "epic", "free");
-        let gp_row = game("gp-1", "Hades", "gamerpower", "free");
-        let raw = vec![epic_row.clone(), gp_row];
+        let gp_row = game("gp-1", "Hades", "epic", "free");
+        let src = |gp: Vec<super::Free>| [("epic", true, vec![epic_row.clone()]), ("gamerpower", true, gp)];
+        let raw = vec![epic_row.clone(), gp_row.clone()];
         let deduped = super::dedupe_free(raw.clone()); // keeps epic's row
         let seen = seen_free(&["epic-0"], 0); // epic seeded before; gp-1 unseen
-        let primed_before: HashSet<String> = ["epic".into()].into();
-        let legacy = false;
-        let seeded_before = |g: &super::Free| legacy || primed_before.contains(&g.source);
-        let fresh = super::fresh_free(&deduped, &raw, &seen, &[]).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>();
-        assert_eq!(fresh.len(), 1);
-        assert_eq!(fresh[0].id, "epic-1");
+        let fresh_of = |primed: &[&str], legacy: bool, list: &[super::Free], gp: Vec<super::Free>| {
+            let primed: HashSet<String> = primed.iter().map(|s| s.to_string()).collect();
+            let keys = super::seeded_free_keys(legacy, &primed, &src(gp));
+            super::fresh_free(list, list, &seen, &[]).into_iter().filter(|g| keys.contains(&super::free_key(g))).map(|g| g.id.clone()).collect::<Vec<_>>()
+        };
+        let keys = super::seeded_free_keys(false, &["epic".into()].into(), &src(vec![gp_row.clone()]));
+        let fresh = super::fresh_free(&deduped, &raw, &seen, &[]).into_iter().filter(|g| keys.contains(&super::free_key(g))).collect::<Vec<_>>();
+        assert_eq!(fresh.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-1"]);
         // a giveaway ONLY on the newly-seeded source stays silent (but its id gets recorded)
-        let only_gp = vec![game("gp-2", "Control", "gamerpower", "free")];
-        let fresh_gp = super::fresh_free(&only_gp, &only_gp, &seen, &[]).into_iter().filter(|g| seeded_before(g)).collect::<Vec<_>>();
-        assert!(fresh_gp.is_empty());
+        let only_gp = vec![game("gp-2", "Control", "gog", "free")];
+        assert!(fresh_of(&["epic"], false, &only_gp, only_gp.clone()).is_empty());
+        // once GamerPower has seeded, its GOG / other-store giveaways notify (they never did:
+        // their source "gog"/"other" was compared with the fetcher names)
+        let other = vec![game("gp-3", "Itch Game", "other", "free")];
+        assert_eq!(fresh_of(&["epic", "gamerpower"], false, &only_gp, only_gp.clone()), ["gp-2"]);
+        assert_eq!(fresh_of(&["epic", "gamerpower"], false, &other, other.clone()), ["gp-3"]);
+        assert_eq!(fresh_of(&[], true, &other, other.clone()), ["gp-3"]); // legacy config: every fetcher counts
     }
 
     #[test]
@@ -2822,6 +2866,21 @@ mod tests {
         assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&super::SeenAt { last: 123, absent_since: 0 }));
         let db: Db = serde_json::from_value(serde_json::json!({"seenFreeIds": {"epic-7": {"last": 5, "absent_since": 7}}})).unwrap();
         assert_eq!(db.seen_free_ids.0.get("epic-7"), Some(&super::SeenAt { last: 5, absent_since: 7 }));
+        // saved as a plain id array (v0.10.5 still reads the config after a downgrade) plus the
+        // timestamps under seenFreeAt; they round-trip
+        let saved = serde_json::to_value(&db).unwrap();
+        assert_eq!(saved["seenFreeIds"], serde_json::json!(["epic-7"]));
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct V0105 { #[allow(dead_code)] seen_free_ids: HashSet<String> }
+        assert!(serde_json::from_value::<V0105>(saved.clone()).is_ok());
+        let back: Db = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(back.seen_free_ids.0.get("epic-7"), Some(&super::SeenAt { last: 5, absent_since: 7 }));
+        // an id v0.10.5 dropped from the array (its timestamp left in seenFreeAt) stays dropped
+        let mut downgraded = saved;
+        downgraded["seenFreeIds"] = serde_json::json!(["gp-1"]);
+        let back: Db = serde_json::from_value(downgraded).unwrap();
+        assert!(!back.seen_free_ids.contains("epic-7") && back.seen_free_ids.0["gp-1"].last > 5);
     }
 
     #[test]
@@ -3377,15 +3436,17 @@ mod tests {
         // dropped; a failed store's keys survive (fresh start: no restored rows).
         let w = |id: &str| WishItem { store: "steam".into(), id: id.into(), name: id.into(), ..Default::default() };
         let mut seen = HashSet::from(["steam:1".to_string(), "steam:gone".into(), "gog:9".into()]);
-        prune_sale_keys(&mut seen, &[w("1")], &HashMap::new(), false);
-        assert_eq!(seen, HashSet::from(["steam:1".to_string()]));
+        prune_sale_keys(&mut seen, &[w("1")], &HashMap::new());
+        assert_eq!(seen, HashSet::from(["steam:1".to_string(), "gog:9".to_string()])); // gog listed no rows: kept
         let mut seen = HashSet::from(["steam:1".to_string(), "gog:9".into()]);
         let errors = HashMap::from([("gog".to_string(), "HTTP 500".to_string())]);
-        prune_sale_keys(&mut seen, &[w("1")], &errors, false);
+        prune_sale_keys(&mut seen, &[w("1")], &errors);
         assert_eq!(seen, HashSet::from(["steam:1".to_string(), "gog:9".to_string()]));
-        // a private Steam wishlist is an empty answer, not an empty wishlist: steam keys survive
+        // an empty OK answer (private Steam wishlist or game details, flaky empty reply) is not an
+        // empty wishlist: the keys of a store that listed no rows survive, a listing store still prunes
+        let gog = WishItem { store: "gog".into(), id: "3".into(), name: "3".into(), ..Default::default() };
         let mut seen: HashSet<String> = ["steam:1".into(), "gog:2".into()].into();
-        prune_sale_keys(&mut seen, &[], &HashMap::new(), true);
+        prune_sale_keys(&mut seen, &[gog], &HashMap::new());
         assert_eq!(seen, HashSet::from(["steam:1".to_string()]));
         // a deal that left the top 60 while still discounted is forgotten; a current one stays
         let d = |id: &str, cut| Deal { id: id.into(), title: id.into(), cut, ..Default::default() };
