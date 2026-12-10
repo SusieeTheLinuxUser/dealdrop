@@ -1885,6 +1885,23 @@ pub(crate) mod unit {
     }
 
     #[test]
+    fn gamerpower_epic_platform_is_an_epic_item() {
+        // GamerPower lists the store in `platforms` ("PC, Epic Games Store"); the card links to
+        // gamerpower.com, so the UI must treat it as Epic for the launcher button (open_deal_in_app
+        // looks the product up by title via epic_product_for_title).
+        let body = r#"[
+            {"id":3876,"title":"Wondering Heart (Epic Games) Giveaway","worth":"$4.99","status":"Active","platforms":"PC, Epic Games Store","end_date":"2027-01-09 23:59:00","open_giveaway_url":"https://www.gamerpower.com/open/wondering-heart-epic-games-giveaway"},
+            {"id":3878,"title":"TTPK (Stove) Giveaway","status":"Active","platforms":"PC","open_giveaway_url":"https://www.gamerpower.com/open/ttpk-stove-giveaway"}
+        ]"#;
+        let v = super::parse_gamerpower(body, "gp-", "free").unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].id.as_str(), v[0].title.as_str(), v[0].source.as_str()), ("gp-3876", "Wondering Heart", "epic"));
+        assert_eq!(v[0].url, "https://www.gamerpower.com/open/wondering-heart-epic-games-giveaway");
+        assert_eq!(v[0].app_id, None);
+        assert_eq!((v[1].title.as_str(), v[1].source.as_str()), ("TTPK (Stove)", "other"));
+    }
+
+    #[test]
     fn cheapshark_parses_deals() {
         let body = r#"[
             {"dealID":"AbC","gameID":"10","title":"Hades","storeID":"1","salePrice":"5.00","normalPrice":"20.00","savings":"75.6","steamAppID":"1145360","thumb":"https://cdn.example/t.jpg","steamRatingText":"Overwhelmingly Positive","steamRatingPercent":"98","steamRatingCount":"250000"},

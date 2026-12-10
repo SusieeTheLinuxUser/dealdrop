@@ -5,6 +5,7 @@ All notable changes to DealDrop are documented in this file.
 ## [v0.10.6] - 2026-12-10
 - Fixed: Linux Flatpak: a deal's **open in app** button now opens the store's launcher (Epic Games Launcher, Steam, GOG Galaxy) when it is installed, instead of silently ending up on the store website in the browser. The deep link is handed to the host's `xdg-open`, whose exit status is now checked, and a failed hand-off falls back to the browser.
 - Fixed: Linux Flatpak: the tray icon was missing. tray-icon ≥ 0.27 canonicalizes the icon directory before reporting it to the panel, and in the sandbox `$XDG_RUNTIME_DIR` is a symlink to the sandbox-only `/run/flatpak`, so the reported path did not exist on the host. The icon file now goes in the host-shared `~/.local/share/com.dealdrop.desktop/tray-icon`.
+- Fixed: GamerPower giveaways on the Epic Games Store (e.g. "Wondering Heart") now get the **Epic app** button like Epic's own listings: the card is treated as an Epic item and `open_deal_in_app` builds `com.epicgames.launcher://store/p/<slug>` from the title lookup, falling back to the browser. Steam giveaways from GamerPower get the Steam button via their app id.
 
 ## [v0.10.5] - 2026-11-15
 - Linux: DealDrop now has its own signed Flatpak repository, so `flatpak update` and Discover / GNOME Software can keep it up to date (see the README for how to add it).
