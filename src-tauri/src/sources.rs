@@ -714,12 +714,7 @@ pub async fn epic_free() -> R<(Vec<Free>, Vec<Free>)> {
 fn parse_epic_free(body: &str) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array();
-    // GraphQL can answer HTTP 200 with errors and no data: that is a failure, not
-    // "no free games" (an empty elements array, or partial data with elements, is kept).
-    if elements.is_none() && v["errors"].as_array().is_some_and(|e| !e.is_empty()) {
-        return Err("Epic free games: GraphQL errors with no elements".into());
-    }
-    Ok(elements.into_iter().flatten()
+    let current: Vec<_> = elements.into_iter().flatten()
         .filter_map(|g| {
             // An element can carry several current windows (a plain discount next to the giveaway):
             // any window at 0% makes it free now, like the upcoming parser below.
@@ -737,7 +732,14 @@ fn parse_epic_free(body: &str) -> R<Vec<Free>> {
                 ..Default::default()
             })
         })
-        .collect())
+        .collect();
+    // An error can leave placeholder games with no promotions in either list.
+    if current.is_empty() && v["errors"].as_array().is_some_and(|e| !e.is_empty())
+        && parse_epic_upcoming(body)?.is_empty()
+    {
+        return Err("GraphQL errors with no usable offers".into());
+    }
+    Ok(current)
 }
 
 /// Upcoming offers at 0% (free next); one that is only discounted is skipped.
@@ -1861,6 +1863,7 @@ pub(crate) mod unit {
         let err = super::parse_epic_free(r#"{"data":null,"errors":[{"message":"boom"}]}"#).unwrap_err();
         assert!(!err.contains("boom"), "{err}"); // static message, no remote text
         assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":null}},"errors":[{"message":"boom"}]}"#).is_err());
+        assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":{"elements":[{"id":"1","title":"Game","promotions":null}]}}},"errors":[{}]}"#).is_err());
         // A legitimate empty list (no errors) stays Ok(empty).
         assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":{"elements":[]}}}}"#).unwrap().is_empty());
         // Partial data is kept: usable elements alongside errors still parse.
@@ -1868,6 +1871,9 @@ pub(crate) mod unit {
         let v = super::parse_epic_free(partial).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].title, "Control");
+        let upcoming = partial.replacen("promotionalOffers", "upcomingPromotionalOffers", 1);
+        assert!(super::parse_epic_free(&upcoming).unwrap().is_empty());
+        assert_eq!(super::parse_epic_upcoming(&upcoming).unwrap().len(), 1);
     }
 
     #[test]
