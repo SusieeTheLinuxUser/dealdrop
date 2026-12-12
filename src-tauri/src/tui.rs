@@ -61,7 +61,11 @@ fn free_row(item: &Free) -> Row {
         .map(|date| format!("ends {date}"))
         .unwrap_or_default();
     Row {
-        title: item.title.clone(),
+        title: if item.kind == "weekend" && !item.title.starts_with("Free weekend (app ") {
+            format!("Free weekend: {}", item.title)
+        } else {
+            item.title.clone()
+        },
         store: item.source.clone(),
         detail,
         url: item.url.clone(),
@@ -88,6 +92,7 @@ fn row_text(row: &Row) -> String {
 #[derive(Default)]
 struct Data {
     free: Vec<Row>,
+    free_feeds: [Vec<Free>; 5],
     deals: Vec<Row>,
     sales: Vec<Row>,
     errors: Vec<String>,
@@ -100,6 +105,18 @@ impl Data {
             1 => &self.deals,
             _ => &self.sales,
         }
+    }
+
+    fn update_free(&mut self, feeds: [(&str, sources::R<Vec<Free>>); 5], errors: &mut Vec<String>) {
+        // Cache before deduplication so a failed feed can still supply a shared title.
+        for (cached, (name, result)) in self.free_feeds.iter_mut().zip(feeds) {
+            match result {
+                Ok(items) => *cached = items,
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
+        }
+        let items = self.free_feeds.iter().flatten().cloned().collect();
+        self.free = crate::dedupe_free(items).iter().map(free_row).collect();
     }
 
     async fn refresh(&mut self) {
@@ -115,34 +132,13 @@ impl Data {
             stores::epic_sales(),
         );
         let mut errors = Vec::new();
-        let free_errors_before = errors.len();
-        let mut free_items = Vec::new();
-        match epic {
-            Ok((now, _)) => free_items.extend(now),
-            Err(e) => errors.push(format!("Epic free games: {e}")),
-        }
-        match steam {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free games: {e}")),
-        }
-        match keep {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free to keep: {e}")),
-        }
-        match gamerpower {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("GamerPower giveaways: {e}")),
-        }
-        match weekends {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free weekends: {e}")),
-        }
-        if errors.len() == free_errors_before || self.free.is_empty() {
-            self.free = crate::dedupe_free(free_items)
-                .iter()
-                .map(free_row)
-                .collect();
-        }
+        self.update_free([
+            ("Epic free games", epic.map(|(now, _)| now)),
+            ("Steam free games", steam),
+            ("Steam free to keep", keep),
+            ("GamerPower giveaways", gamerpower),
+            ("Steam free weekends", weekends),
+        ], &mut errors);
 
         match hot {
             Ok(items) => self.deals = items.iter().map(deal_row).collect(),
@@ -200,7 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut selected = [0usize; 3];
     terminal.draw(|frame| draw(frame, &data, tab, 0, "Loading…"))?;
     runtime.block_on(data.refresh());
-    let mut status = "Loaded public store data".to_string();
+    let mut status = "Loaded".to_string();
 
     loop {
         terminal.draw(|frame| draw(frame, &data, tab, selected[tab], &status))?;
@@ -224,7 +220,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 status = if data.errors.is_empty() {
                     "Updated".into()
                 } else {
-                    "Some sources failed; showing available data".into()
+                    "Partial update".into()
                 };
                 for (i, sel) in selected.iter_mut().enumerate() {
                     *sel = (*sel).min(data.rows(i).len().saturating_sub(1));
@@ -253,12 +249,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn draw(frame: &mut ratatui::Frame<'_>, data: &Data, tab: usize, selected: usize, status: &str) {
     let area = frame.area();
+    let compact = area.height < 9;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(2),
+            Constraint::Length(if compact { 1 } else { 3 }),
         ])
         .split(area);
     let titles = ["1 Free now", "2 Hot deals", "3 Store sales"];
@@ -316,7 +313,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, data: &Data, tab: usize, selected: usize
         format!("{status}  |  {error}")
     };
     frame.render_widget(
-        Paragraph::new(text).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(text).block(Block::default().borders(if compact { Borders::NONE } else { Borders::ALL })),
         chunks[2],
     );
 }
@@ -386,6 +383,45 @@ mod tests {
     }
 
     #[test]
+    fn refresh_keeps_only_failed_feed() {
+        let game = |title: &str| Free { title: title.into(), ..Default::default() };
+        let mut data = Data::default();
+        let mut errors = vec![];
+        for (epic, steam) in [(Ok(vec![game("Cached")]), "Old"), (Err("offline".into()), "New")] {
+            data.update_free([("Epic", epic), ("Steam", Ok(vec![game(steam)])),
+                ("Keep", Ok(vec![])), ("GP", Ok(vec![])), ("Weekend", Ok(vec![]))], &mut errors);
+        }
+        assert_eq!(errors, ["Epic: offline"]);
+        assert_eq!(data.free.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Cached", "New"]);
+    }
+
+    #[test]
+    fn short_terminal_shows_game_and_error() {
+        let data = Data {
+            free: vec![Row { title: "Hades".into(), ..Default::default() }],
+            errors: vec!["Steam free games: offline".into()],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(50, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &data, 0, 0, "Partial update")).unwrap();
+        let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Hades") && screen.contains("Steam free games: offline"), "{screen}");
+    }
+
+    #[test]
+    fn footer_shows_status_and_error() {
+        use ratatui::backend::TestBackend;
+        let data = Data { errors: vec!["Store failed".into()], ..Default::default() };
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &data, 0, 0, "Updated")).unwrap();
+        let buffer = terminal.backend().buffer();
+        // Inner footer line: one row above the bottom border of the 12-row screen.
+        let line: String = (1..99).map(|x| buffer[(x, 10)].symbol()).collect();
+        assert!(line.contains("Updated"), "{line:?}");
+        assert!(line.contains("Store failed"), "{line:?}");
+    }
+
+    #[test]
     fn row_format_includes_store_and_price() {
         let row = Row {
             title: "Example Game".into(),
@@ -410,5 +446,36 @@ mod tests {
         assert_eq!(row_text(&endless), "QWOP  [other]");
         let deal = deal_row(&Deal { title: "Control".into(), shop: "Epic".into(), price: 5.0, cut: 75, url: "u".into(), ..Default::default() });
         assert_eq!((deal.title.as_str(), deal.store.as_str(), deal.detail.as_str()), ("Control", "Epic", "$5.00 · 75% off"));
+    }
+
+    #[test]
+    fn weekend_rows_identify_temporary_access() {
+        let weekend = free_row(&Free {
+            title: "Hades".into(),
+            source: "steam".into(),
+            kind: "weekend".into(),
+            end_date: Some("2026-10-24 23:59:59".into()),
+            ..Default::default()
+        });
+        assert_eq!(weekend.title, "Free weekend: Hades");
+        assert_eq!(weekend.detail, "ends 2026-10-24 23:59:59");
+
+        let placeholder = free_row(&Free {
+            title: "Free weekend (app 42)".into(),
+            source: "steam".into(),
+            kind: "weekend".into(),
+            ..Default::default()
+        });
+        assert_eq!(placeholder.title, "Free weekend (app 42)");
+
+        let permanent = free_row(&Free {
+            title: "Hades".into(),
+            source: "steam".into(),
+            kind: "free".into(),
+            end_date: Some("2026-10-24 23:59:59".into()),
+            ..Default::default()
+        });
+        assert_eq!(permanent.title, "Hades");
+        assert_eq!(permanent.detail, "ends 2026-10-24 23:59:59");
     }
 }
