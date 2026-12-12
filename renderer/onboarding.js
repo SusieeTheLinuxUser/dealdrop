@@ -49,14 +49,12 @@
     if (!dialog || saving) return
     saving = true
     dialog.inert = true // no choices, Next or "Show me around" while the save is in flight
-    const wasOnboarded = api().state.settings.onboarded
-    api().state.settings.onboarded = true
+    // A background theme save must not see completion until this write succeeds.
     try {
-      await window.api.saveSettings(api().state.settings)
+      await window.api.saveSettings({ ...api().state.settings, onboarded: true })
     } catch {
       saving = false
       saveFailed = true
-      api().state.settings.onboarded = wasOnboarded
       dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
       const inner = dialog.querySelector('.onboarding-dialog')
       if (inner) { inner.classList.remove('tour-active'); inner.removeAttribute('aria-hidden') }
@@ -68,6 +66,7 @@
       fitDialog()
       return
     }
+    api().state.settings.onboarded = true
     closeGuide()
   }
   function closeGuide () {

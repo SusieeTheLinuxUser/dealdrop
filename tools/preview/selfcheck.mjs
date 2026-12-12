@@ -566,7 +566,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
     'function render () { calls.render++ }',
     'function fitDialog () {}',
-    'window.api = { saveSettings: () => { calls.save++; return saveImpl() }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
+    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
     onbBetween('async function finish', '\n  function render'),
     onbBetween('async function onboardingSignIn', '\n  function start ()'),
   ].join('\n'), ctx)
@@ -585,6 +585,22 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   ctx.keydown({ key: 'Escape', preventDefault () {} })
   assert.equal(dialog.removed, true, 'a read-only config must not trap the user in the guide')
   assert.equal(calls.save, 1)
+  assert.equal(onbState.settings.onboarded, false)
+}
+{
+  // A sale-theme save can read the shared settings before Finish gets its answer.
+  let rejectFinish
+  const writes = []
+  const { ctx, onbState } = makeOnbCtx(s => {
+    writes.push(s.onboarded)
+    if (writes.length === 1) return new Promise((resolve, reject) => { rejectFinish = reject })
+    return Promise.resolve()
+  })
+  const finishing = ctx.finish()
+  await ctx.window.api.saveSettings(onbState.settings)
+  rejectFinish('disk full')
+  await finishing
+  assert.deepEqual(writes, [true, false], 'only Finish can submit a pending completion')
   assert.equal(onbState.settings.onboarded, false)
 }
 {

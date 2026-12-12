@@ -1441,6 +1441,8 @@ fn apply_settings(st: &AppState, mut settings: Settings) -> Result<(), String> {
     let mut db = st.db.lock().unwrap();
     let changed = db.settings.check_interval != settings.check_interval || (settings.show_loot && !db.settings.show_loot);
     let onboarded = db.settings.onboarded;
+    // A background save queued before Finish must not undo a successful completion.
+    settings.onboarded |= onboarded;
     db.settings = settings;
     st.save(&db);
     if changed { st.wake.notify_one(); }
@@ -3143,6 +3145,9 @@ mod tests {
         assert!(st.read(|d| !d.settings.onboarded && d.settings.check_interval == 240));
         st.path = dir.join("config.json");
         super::apply_settings(&st, settings).unwrap();
+        assert!(load_db(&st.path).unwrap().settings.onboarded);
+        // A theme save started before Finish succeeded may arrive after it.
+        super::apply_settings(&st, Settings::default()).unwrap();
         assert!(load_db(&st.path).unwrap().settings.onboarded);
         std::fs::remove_dir_all(dir).unwrap();
     }
