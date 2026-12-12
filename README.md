@@ -43,7 +43,7 @@ Optional store sign-in enables wishlist alerts. No API keys or telemetry; DealDr
 - **Keyboard-friendly cards** — press Enter on a free game, store sale or hot deal to open its store page; launcher and browser buttons remain available
 - **Responsive layouts** — card grids fill wide windows while keeping rows and text at a readable width
 - **Bundled fonts** — DM Sans and DM Mono load locally, with no third-party font requests
-- **Safe settings** — an unreadable `config.json` is kept aside as `config.bad.json` instead of being overwritten
+- **Safe settings** — malformed settings are backed up as `config.bad.json`. If DealDrop cannot read `config.json`, it leaves the file alone and pauses saving until restart
 - Native Rust backend (Tauri) — small download, low memory
 - **Updates itself** on Linux: when a new release is out, the sidebar shows **Update to vX.Y.Z**; one click installs it and restarts (Windows/macOS: opens the download page; a copy from the signed Flatpak repo updates through `flatpak update` or your software center). Settings → About → **Check for updates** checks right away
 

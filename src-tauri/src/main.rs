@@ -204,6 +204,7 @@ struct Snapshot {
     wishlist_errors: HashMap<String, String>,
     /// Sources that failed this round ("Epic sales: HTTP 500"); the sidebar shows them in a red box.
     source_errors: Vec<String>,
+    save_error: Option<String>,
     last_checked: u64,
     /// Steam appid → ProtonDB tier ("platinum" … "borked") for the games listed above. Linux only.
     proton: HashMap<String, String>,
@@ -244,7 +245,9 @@ struct AppState {
     poll_lock: AsyncMutex<()>,
     account_generation: AtomicU64,
     wake: Notify,
-    /// Why the last config write failed; the next one that works clears it. Shown in the error box like `CONFIG_STUCK`.
+    /// An unread config must stay untouched for this run.
+    config_stuck: bool,
+    /// A startup error, or the last failed write until a save succeeds.
     save_error: Mutex<Option<String>>,
     /// The config text as last written; `save` skips the write when it is unchanged, so the
     /// several `edit` calls per poll don't each serialize+fsync the whole file under the db lock.
@@ -252,6 +255,24 @@ struct AppState {
 }
 
 impl AppState {
+    fn from_config(path: PathBuf, loaded: Result<Db, String>) -> Self {
+        let (db, error) = match loaded {
+            Ok(db) => (db, None),
+            Err(e) => { eprintln!("{e}"); (Db::default(), Some(e)) }
+        };
+        Self {
+            db: Mutex::new(db),
+            path,
+            snapshot: Mutex::new(None),
+            poll_lock: AsyncMutex::new(()),
+            account_generation: AtomicU64::new(0),
+            wake: Notify::new(),
+            config_stuck: error.is_some(),
+            save_error: Mutex::new(error),
+            last_saved: Mutex::new(None),
+        }
+    }
+
     /// Mutate the db and persist it (0600: it holds API keys and tokens).
     fn edit<T>(&self, f: impl FnOnce(&mut Db) -> T) -> T { self.edit_at(None, f).unwrap() }
     /// `edit` for a poll that started at account generation `at` (`None`: not a poll): once the account
@@ -261,7 +282,6 @@ impl AppState {
         let mut db = self.db.lock().unwrap();
         if at.is_some_and(|at| self.account_generation.load(Ordering::SeqCst) != at) { return None; }
         let out = f(&mut db);
-        if CONFIG_STUCK.get().is_some() { return Some(out); } // never overwrite a config.json we couldn't read or move aside
         self.save(&db);
         Some(out)
     }
@@ -269,6 +289,7 @@ impl AppState {
     /// An unchanged db is not rewritten (the per-poll edits would otherwise fsync the whole
     /// config several times per poll while the sync UI commands wait on this lock).
     fn save(&self, db: &Db) {
+        if self.config_stuck { return; }
         let Ok(text) = serde_json::to_string_pretty(db) else {
             let msg = "config.json couldn't be serialized".to_string();
             eprintln!("{msg}");
@@ -616,7 +637,6 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let prev = st.snapshot.lock().unwrap().as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
 
     let source_errors = Mutex::new(Vec::<String>::new());
-    if let Some(why) = CONFIG_STUCK.get().cloned().or_else(|| st.save_error.lock().unwrap().clone()) { source_errors.lock().unwrap().push(failure("Settings aren't being saved", &why)); }
 
     // 1+2. Everything that needs no account, in parallel.
     // Steam's featuredcategories body is fetched once and shared by the sale detection and the
@@ -911,6 +931,8 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     if settings.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
 
     Snapshot {
+        // Report the outcome after this poll's writes, including successful retries.
+        save_error: st.save_error.lock().unwrap().as_deref().map(|why| failure("Settings aren't being saved", why)),
         free_games, free_weekends, free_upcoming, free_loot, sales, live_sale, deals, deals_source, deals_error,
         wishlist, wishlist_private, wishlist_errors, source_errors: source_errors.into_inner().unwrap(), last_checked: now_ms(),
         proton: proton.tiers, steam_ids: proton.ids,
@@ -1242,7 +1264,8 @@ fn wishlist_notice(fresh: &[&WishItem], proton: &Proton) -> Option<Notice> {
 /// sale notifies again. A deeper cut while it stays at 5% or more does not.
 fn remember_wishlist(seen: &mut HashSet<String>, items: &[WishItem], min_cut: u32) {
     seen.extend(items.iter().filter(|w| discount(w) >= min_cut).map(sale_key));
-    for w in items { if discount(w) < 5 { seen.remove(&sale_key(w)); } }
+    // A row with no price (e.g. missing Steam item details) cannot confirm the sale ended.
+    for w in items { if w.price_info.as_ref().is_some_and(|p| p.discount < 5) { seen.remove(&sale_key(w)); } }
 }
 
 fn notify_wishlist(app: &AppHandle, st: &AppState, at: u64, items: &[WishItem], listed: &[WishItem], errors: &HashMap<String, String>, proton: &Proton) {
@@ -1403,19 +1426,33 @@ fn accounts(st: &AppState) -> Accounts {
 fn get_settings(st: State<AppState>) -> Settings { st.read(|d| d.settings.clone()) }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) {
-    let mut settings = settings;
+fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) -> Result<(), String> {
+    let result = apply_settings(&st, settings);
+    // hiding a game changes the tray counts now, not at the next poll
+    refresh_tray(&app);
+    result
+}
+
+fn apply_settings(st: &AppState, mut settings: Settings) -> Result<(), String> {
     settings.hidden = normalize_hidden(settings.hidden);
     settings.price_targets = normalize_targets(settings.price_targets);
     snap_cuts(&mut settings);
     // A new interval, or loot just switched on (fetch it now rather than at the next poll)
-    let changed = st.edit(|d| {
-        let c = d.settings.check_interval != settings.check_interval || (settings.show_loot && !d.settings.show_loot);
-        d.settings = settings; c
-    });
+    let mut db = st.db.lock().unwrap();
+    let changed = db.settings.check_interval != settings.check_interval || (settings.show_loot && !db.settings.show_loot);
+    let onboarded = db.settings.onboarded;
+    // A background save queued before Finish must not undo a successful completion.
+    settings.onboarded |= onboarded;
+    db.settings = settings;
+    st.save(&db);
     if changed { st.wake.notify_one(); }
-    // hiding a game changes the tray counts now, not at the next poll
-    refresh_tray(&app);
+    // Keep choices active in memory, but a failed Finish must not mark the guide complete
+    // on a later background save. Read the result before another writer can replace it.
+    if let Some(why) = st.save_error.lock().unwrap().clone() {
+        db.settings.onboarded = onboarded;
+        return Err(why);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1720,33 +1757,25 @@ async fn wishlist_game_deals(app_id: String, name: String) -> Value {
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
-fn load_db(path: &PathBuf) -> Db {
+fn load_db(path: &std::path::Path) -> Result<Db, String> {
     let why = match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Db::default(),
-        Err(e) => e.to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Db::default()),
+        Err(e) => return Err(format!("{} couldn't be read ({e}). Check access, then restart DealDrop.", path.display())),
         Ok(bytes) => match serde_json::from_slice::<Db>(&bytes) {
-            Ok(mut db) => { snap_cuts(&mut db.settings); return db }
+            Ok(mut db) => { snap_cuts(&mut db.settings); return Ok(db) }
             Err(e) => e.to_string(),
         },
     };
-    // Keep the unreadable file (sign-in tokens, settings) instead of overwriting it on the next save,
+    // Keep the malformed file (sign-in tokens, settings) instead of overwriting it on the next save,
     // and never replace an earlier one: config.bad.json, config.bad2.json, …
     let bad = (1..).map(|n| path.with_extension(if n == 1 { "bad.json".into() } else { format!("bad{n}.json") }))
         .find(|p| !p.exists()).unwrap();
-    match std::fs::rename(path, &bad) {
-        Ok(()) => eprintln!("config.json is unreadable ({why}); moved it to {}", bad.display()),
-        Err(e) => {
-            let msg = format!("{} couldn't be read ({why}) or moved aside ({e}). Fix or remove it, then restart DealDrop.", path.display());
-            eprintln!("{msg}");
-            let _ = CONFIG_STUCK.set(msg);
-        }
-    }
-    Db::default()
+    std::fs::rename(path, &bad).map_err(|e| format!(
+        "{} couldn't be parsed ({why}) or moved aside ({e}). Fix or remove it, then restart DealDrop.", path.display()
+    ))?;
+    eprintln!("config.json is unreadable ({why}); moved it to {}", bad.display());
+    Ok(Db::default())
 }
-
-/// Set when config.json is unreadable and couldn't be moved aside (e.g. locked by antivirus or a sync
-/// tool): this run keeps its settings in memory only, and the error box says so.
-static CONFIG_STUCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn main() {
     if std::env::args().any(|arg| arg == "--tui") {
@@ -1767,16 +1796,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let path = app.path().config_dir()?.join("dealdrop").join("config.json");
-            app.manage(AppState {
-                db: Mutex::new(load_db(&path)),
-                path,
-                snapshot: Mutex::new(None),
-                poll_lock: AsyncMutex::new(()),
-                account_generation: AtomicU64::new(0),
-                wake: Notify::new(),
-                save_error: Mutex::new(None),
-                last_saved: Mutex::new(None),
-            });
+            let loaded = load_db(&path);
+            app.manage(AppState::from_config(path, loaded));
             std::thread::spawn(autostart::refresh); // off the startup path: reads the autostart file
 
             // The main webview may only ever show the bundled UI. Anything else (a stray link,
@@ -1988,11 +2009,26 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let writable = std::fs::write(dir.join("probe"), "").is_ok(); // root ignores the mode: nothing to test
         if !writable {
-            assert!(load_db(&path).steam_id.is_none());
-            assert!(path.exists() && super::CONFIG_STUCK.get().is_some_and(|m| m.contains("restart DealDrop")));
+            assert!(load_db(&path).is_err_and(|m| m.contains("restart DealDrop")));
+            assert!(path.exists());
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_is_not_evidence_of_corrupt_json() {
+        let path = std::env::temp_dir().join(format!("dealdrop-read-{}", std::process::id())).join("config.json");
+        // A directory gives a read error even as root, while its parent allows renaming.
+        std::fs::create_dir_all(&path).unwrap();
+        let st = super::AppState::from_config(path.clone(), load_db(&path));
+        assert!(path.is_dir(), "leave the original in place on an I/O error");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "original").unwrap(); // access returns after startup
+        st.edit(|db| db.primed = true);
+        assert!(super::apply_settings(&st, Settings::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -2002,13 +2038,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, "{ not json").unwrap();
-        let db = load_db(&path);
+        let db = load_db(&path).unwrap();
         assert!(db.steam_id.is_none() && !db.primed);
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.join("config.bad.json")).unwrap(), "{ not json");
-        assert!(load_db(&path).steam_id.is_none()); // missing file: defaults, nothing moved
+        assert!(load_db(&path).unwrap().steam_id.is_none()); // missing file: defaults, nothing moved
         std::fs::write(&path, b"{\"steamId\":\"\xff\"}").unwrap(); // not UTF-8: also kept, next to the first
-        load_db(&path);
+        load_db(&path).unwrap();
         assert!(!path.exists() && dir.join("config.bad2.json").exists());
         assert_eq!(std::fs::read_to_string(dir.join("config.bad.json")).unwrap(), "{ not json");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3052,6 +3088,17 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_price_does_not_restart_a_wishlist_sale() {
+        let mut seen = HashSet::new();
+        let sale = [wish("10", "Hades", Some(30))];
+        remember_wishlist(&mut seen, &sale, 20);
+        remember_wishlist(&mut seen, &[wish("10", "Hades", None)], 20);
+        assert!(fresh_wishlist(&sale, &seen, &[], 20).is_empty());
+        remember_wishlist(&mut seen, &[wish("10", "Hades", Some(0))], 20);
+        assert_eq!(fresh_wishlist(&sale, &seen, &[], 20).len(), 1);
+    }
+
+    #[test]
     fn a_wishlist_sale_is_forgotten_below_five_percent() {
         let mut seen = HashSet::new();
         let items = vec![wish("10", "Hades", Some(30))];
@@ -3079,18 +3126,30 @@ mod tests {
         assert_eq!(n.body, "Game 0, Game 1, Game 2, Game 3…");
     }
 
-    /// A state that never touches the disk (these tests only read).
     fn test_state(db: Db) -> super::AppState {
-        super::AppState {
-            path: std::env::temp_dir().join(format!("dealdrop-test-{}.json", std::process::id())),
-            db: std::sync::Mutex::new(db),
-            snapshot: std::sync::Mutex::new(None),
-            poll_lock: tokio::sync::Mutex::new(()),
-            account_generation: std::sync::atomic::AtomicU64::new(0),
-            wake: tokio::sync::Notify::new(),
-            save_error: std::sync::Mutex::new(None),
-            last_saved: std::sync::Mutex::new(None),
-        }
+        let path = std::env::temp_dir().join(format!("dealdrop-test-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        super::AppState::from_config(path, Ok(db))
+    }
+
+    #[test]
+    fn settings_report_a_failed_write_immediately() {
+        let mut st = test_state(Db::default());
+        let dir = std::env::temp_dir().join(format!("dealdrop-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        st.path = blocker.join("config.json");
+        let settings = Settings { onboarded: true, check_interval: 240, ..Default::default() };
+        let result = super::apply_settings(&st, settings.clone());
+        assert!(result.is_err());
+        assert!(st.read(|d| !d.settings.onboarded && d.settings.check_interval == 240));
+        st.path = dir.join("config.json");
+        super::apply_settings(&st, settings).unwrap();
+        assert!(load_db(&st.path).unwrap().settings.onboarded);
+        // A theme save started before Finish succeeded may arrive after it.
+        super::apply_settings(&st, Settings::default()).unwrap();
+        assert!(load_db(&st.path).unwrap().settings.onboarded);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3126,7 +3185,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = test_state(Db::default());
         st.path = dir.join("config.json");
-        // save() directly: edit() would be a no-op once another test has set CONFIG_STUCK
         let db = Db::default();
         st.save(&db); // first write
         assert!(st.save_error.lock().unwrap().is_none());
@@ -3389,12 +3447,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{"settings":{"wishlistMinCut":0,"bigDealMinCut":3,"checkInterval":0}}"#).unwrap();
-        let s = load_db(&path).settings;
+        let s = load_db(&path).unwrap().settings;
         assert_eq!((s.wishlist_min_cut, s.big_deal_min_cut), (10, 50));
         std::fs::write(&path, r#"{"settings":{"wishlistMinCut":30,"bigDealMinCut":85}}"#).unwrap();
-        let s = load_db(&path).settings;
+        let s = load_db(&path).unwrap().settings;
         assert_eq!((s.wishlist_min_cut, s.big_deal_min_cut), (30, 85));
-        assert_eq!(load_db(&dir.join("missing.json")).settings.wishlist_min_cut, 20);
+        assert_eq!(load_db(&dir.join("missing.json")).unwrap().settings.wishlist_min_cut, 20);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3482,7 +3540,7 @@ mod tests {
         assert!(!seen.contains("steam:1"));
         assert_eq!(fresh_wishlist(&list(20), &seen, &[], 20).len(), 1); // at the cut counts
         assert!(fresh_wishlist(&list(19), &seen, &[], 20).is_empty());
-        remember_wishlist(&mut seen, &[WishItem { store: "steam".into(), id: "2".into(), ..Default::default() }], 20); // no price: forgotten, not recorded
+        remember_wishlist(&mut seen, &[WishItem { store: "steam".into(), id: "2".into(), ..Default::default() }], 20); // no price: not recorded
         assert!(seen.is_empty());
     }
 
