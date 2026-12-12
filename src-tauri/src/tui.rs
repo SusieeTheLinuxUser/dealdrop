@@ -61,7 +61,11 @@ fn free_row(item: &Free) -> Row {
         .map(|date| format!("ends {date}"))
         .unwrap_or_default();
     Row {
-        title: item.title.clone(),
+        title: if item.kind == "weekend" && !item.title.starts_with("Free weekend (app ") {
+            format!("Free weekend: {}", item.title)
+        } else {
+            item.title.clone()
+        },
         store: item.source.clone(),
         detail,
         url: item.url.clone(),
@@ -258,7 +262,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, data: &Data, tab: usize, selected: usize
         .constraints([
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(2),
+            Constraint::Length(3),
         ])
         .split(area);
     let titles = ["1 Free now", "2 Hot deals", "3 Store sales"];
@@ -386,6 +390,19 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_status_and_error() {
+        use ratatui::backend::TestBackend;
+        let data = Data { errors: vec!["Store failed".into()], ..Default::default() };
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &data, 0, 0, "Updated")).unwrap();
+        let buffer = terminal.backend().buffer();
+        // Inner footer line: one row above the bottom border of the 12-row screen.
+        let line: String = (1..99).map(|x| buffer[(x, 10)].symbol()).collect();
+        assert!(line.contains("Updated"), "{line:?}");
+        assert!(line.contains("Store failed"), "{line:?}");
+    }
+
+    #[test]
     fn row_format_includes_store_and_price() {
         let row = Row {
             title: "Example Game".into(),
@@ -410,5 +427,36 @@ mod tests {
         assert_eq!(row_text(&endless), "QWOP  [other]");
         let deal = deal_row(&Deal { title: "Control".into(), shop: "Epic".into(), price: 5.0, cut: 75, url: "u".into(), ..Default::default() });
         assert_eq!((deal.title.as_str(), deal.store.as_str(), deal.detail.as_str()), ("Control", "Epic", "$5.00 · 75% off"));
+    }
+
+    #[test]
+    fn weekend_rows_identify_temporary_access() {
+        let weekend = free_row(&Free {
+            title: "Hades".into(),
+            source: "steam".into(),
+            kind: "weekend".into(),
+            end_date: Some("2026-10-24 23:59:59".into()),
+            ..Default::default()
+        });
+        assert_eq!(weekend.title, "Free weekend: Hades");
+        assert_eq!(weekend.detail, "ends 2026-10-24 23:59:59");
+
+        let placeholder = free_row(&Free {
+            title: "Free weekend (app 42)".into(),
+            source: "steam".into(),
+            kind: "weekend".into(),
+            ..Default::default()
+        });
+        assert_eq!(placeholder.title, "Free weekend (app 42)");
+
+        let permanent = free_row(&Free {
+            title: "Hades".into(),
+            source: "steam".into(),
+            kind: "free".into(),
+            end_date: Some("2026-10-24 23:59:59".into()),
+            ..Default::default()
+        });
+        assert_eq!(permanent.title, "Hades");
+        assert_eq!(permanent.detail, "ends 2026-10-24 23:59:59");
     }
 }

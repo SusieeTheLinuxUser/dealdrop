@@ -713,7 +713,13 @@ pub async fn epic_free() -> R<(Vec<Free>, Vec<Free>)> {
 
 fn parse_epic_free(body: &str) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    Ok(v["data"]["Catalog"]["searchStore"]["elements"].as_array().into_iter().flatten()
+    let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array();
+    // GraphQL can answer HTTP 200 with errors and no data: that is a failure, not
+    // "no free games" (an empty elements array, or partial data with elements, is kept).
+    if elements.is_none() && v["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err("Epic free games: GraphQL errors with no elements".into());
+    }
+    Ok(elements.into_iter().flatten()
         .filter_map(|g| {
             // An element can carry several current windows (a plain discount next to the giveaway):
             // any window at 0% makes it free now, like the upcoming parser below.
@@ -1846,6 +1852,22 @@ pub(crate) mod unit {
         assert_eq!(next[0].url, "https://store.epicgames.com/p/hades");
         assert_eq!(next[0].image.as_deref(), Some("https://cdn.example/hades.jpg"));
         assert!(super::parse_epic_upcoming("nope").is_err());
+    }
+
+    #[test]
+    fn epic_free_rejects_errors_without_elements() {
+        // HTTP 200 + GraphQL errors + no elements is a failure, not "no free games"
+        // (returning empty would drop the cached current/upcoming games).
+        let err = super::parse_epic_free(r#"{"data":null,"errors":[{"message":"boom"}]}"#).unwrap_err();
+        assert!(!err.contains("boom"), "{err}"); // static message, no remote text
+        assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":null}},"errors":[{"message":"boom"}]}"#).is_err());
+        // A legitimate empty list (no errors) stays Ok(empty).
+        assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":{"elements":[]}}}}"#).unwrap().is_empty());
+        // Partial data is kept: usable elements alongside errors still parse.
+        let partial = r#"{"data":{"Catalog":{"searchStore":{"elements":[{"title":"Control","id":"offer1","productSlug":"control","promotions":{"promotionalOffers":[{"promotionalOffers":[{"discountSetting":{"discountPercentage":0}}]}]}}]}}},"errors":[{"message":"boom"}]}"#;
+        let v = super::parse_epic_free(partial).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].title, "Control");
     }
 
     #[test]
