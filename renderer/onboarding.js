@@ -1,6 +1,6 @@
 (() => {
   let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1, saving = false
-  let tourOverlay = null, tourIndex = -1
+  let tourOverlay = null, tourIndex = -1, saveFailed = false
   const api = () => window.dealDropOnboarding
   const labels = ['Welcome', 'Appearance', 'Notifications', 'Stores & launchers', 'Done']
   const tourStops = [
@@ -14,6 +14,7 @@
   // still open, so every step after the await first checks that the dialog still exists.
   async function onboardingSignIn (key, b) {
     if (!dialog) return
+    saveFailed = false
     dialog.querySelector('.onboarding-error').textContent = ''
     b.disabled = true; b.textContent = 'Opening…'
     try {
@@ -54,6 +55,7 @@
       await window.api.saveSettings(api().state.settings)
     } catch {
       saving = false
+      saveFailed = true
       api().state.settings.onboarded = wasOnboarded
       dialog.classList.remove('touring') // finishing from the tour: make the dialog (and the error) visible again
       const inner = dialog.querySelector('.onboarding-dialog')
@@ -62,17 +64,28 @@
       dialog.querySelector('button:not(:disabled)')?.focus() // the tour button that had focus is gone
       // set only once the dialog is exposed again, so screen readers announce it
       const err = dialog.querySelector('.onboarding-error')
-      if (err) err.textContent = 'Couldn\'t save your choices. They work for now; DealDrop will show this guide again next time.'
+      if (err) err.textContent = "Couldn't save your choices. Try again or press Escape to continue without saving."
+      fitDialog()
       return
     }
+    closeGuide()
+  }
+  function closeGuide () {
     saving = false
+    saveFailed = false
     api().state.onboardingOpen = false
     document.removeEventListener('keydown', keydown); removeEventListener('resize', fitDialog); dialog.remove(); dialog = null
     if (api().state.page === 'settings') api().renderSettings()
     returnFocus?.focus?.()
   }
   function keydown (e) {
-    if (e.key === 'Escape') { e.preventDefault(); if (tourOverlay) endTour(); else finish(); return }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      if (tourOverlay) endTour()
+      else if (saveFailed && !saving) closeGuide()
+      else finish()
+      return
+    }
     const layer = tourOverlay || dialog
     if (e.key !== 'Tab' || !layer) return
     const items = [...layer.querySelectorAll('button:not(:disabled),select,a[href]')]
@@ -86,6 +99,7 @@
     const focusKey = dialog.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null
     const stepChanged = lastAnnouncedStep !== step
     const settings = state.settings, body = dialog.querySelector('.onboarding-content')
+    saveFailed = false
     dialog.querySelector('.onboarding-error').textContent = ''
     dialog.querySelector('.onboarding-count').textContent = 'Step ' + (step + 1) + ' of 5'
     if (lastAnnouncedStep !== step) {
