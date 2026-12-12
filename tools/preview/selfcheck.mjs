@@ -93,6 +93,11 @@ assert.notEqual(h.claimKey(freeGame('a', 'कल')), h.claimKey(freeGame('b', '�
 assert.equal(h.claimKey(freeGame('x', '★★★')), 'free:★★★') // no alphabetic/numeric chars: whitespace-tidy fallback
 assert.equal(h.claimKey({ id: 'w1', title: 'Weekend Game', type: 'weekend' }), 'weekend:weekendgame')
 assert.equal(JSON.stringify(h.pruneClaimed(['gone'], [freeGame('a', 'A'), freeGame('b', 'B')])), '[]')
+const partialGames = [freeGame('gp-1', 'B')]
+assert.deepEqual([...h.pruneClaimed(['free:hades'], partialGames, ['Epic free games: timeout'])], ['free:hades'],
+  'a partial first poll must not forget a claim from a missing store')
+assert.deepEqual([...h.pruneClaimed(['free:hades'], partialGames, ['Epic sales: timeout'])], [],
+  'a failed sales feed does not prevent pruning giveaways')
 // an old claim stored as a raw source id migrates to the key of the game that id belongs to
 assert.equal(JSON.stringify(h.pruneClaimed(['epic-1', 'gp-9', 'gone'], [freeGame('epic-1', 'Hades'), freeGame('gp-9', 'Hades!')])), '["free:hades"]')
 // the migration must be applied even when the array length is unchanged (one legacy claim -> one key)
@@ -557,13 +562,12 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     window: {},
   })
   vm.runInContext([
-    'var dialog = globalThis.dialog, returnFocus = null, saving = false',
+    'var dialog = globalThis.dialog, returnFocus = null, saving = false, tourOverlay = null, saveFailed = false',
     'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
     'function render () { calls.render++ }',
-    'function keydown () {}', // stubs for the module-level listeners finish() detaches
     'function fitDialog () {}',
     'window.api = { saveSettings: () => { calls.save++; return saveImpl() }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
-    onbBetween('async function finish', '\n  function keydown'),
+    onbBetween('async function finish', '\n  function render'),
     onbBetween('async function onboardingSignIn', '\n  function start ()'),
   ].join('\n'), ctx)
   return { ctx, errEl, dialog, onbState, calls }
@@ -578,6 +582,10 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(onbState.onboardingOpen, true)
   assert.match(errEl.textContent, /save/i, 'a failed save must say so')
   assert.equal(calls.renderSettings, 0)
+  ctx.keydown({ key: 'Escape', preventDefault () {} })
+  assert.equal(dialog.removed, true, 'a read-only config must not trap the user in the guide')
+  assert.equal(calls.save, 1)
+  assert.equal(onbState.settings.onboarded, false)
 }
 {
   // a successful save closes as before
@@ -748,7 +756,7 @@ assert.match(app, /if \(e\.key === 'Escape'\) \{ e\.preventDefault\(\); closeSho
 assert.equal([...app.matchAll(/returnFocus\?\.focus\?\.\(\)/g)].length, 2)
 assert.match(onboardingJs, /role="dialog" aria-modal="true" aria-labelledby="onboarding-title"/)
 assert.match(onboardingJs, /role="dialog" aria-modal="true" aria-labelledby="tour-title"/)
-assert.match(onboardingJs, /if \(e\.key === 'Escape'\) \{ e\.preventDefault\(\); if \(tourOverlay\) endTour\(\); else finish\(\); return \}/)
+assert.match(onboardingJs, /if \(e\.key === 'Escape'\) \{\s*e\.preventDefault\(\)\s*if \(tourOverlay\) endTour\(\)/)
 assert.match(onboardingJs, /returnFocus\?\.focus\?\.\(\)/)
 // (6) tabs, filters and the search combobox expose the current choice
 assert.match(app, /tab\.setAttribute\('aria-selected', String\(key === selected\)\)/)

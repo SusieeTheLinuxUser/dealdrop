@@ -79,7 +79,9 @@ const claimKey = g => {
   if (!k) k = t.trim().toLowerCase().replace(/\s+/g, ' ')
   return `${g.type ?? 'free'}:${k}`
 }
-function pruneClaimed (ids, games) {
+function pruneClaimed (ids, games, sourceErrors = []) {
+  // After restart a failed source has no cached rows. Keep its claims until it answers.
+  const partial = freeSourceFailed(sourceErrors)
   const byKey = new Map(games.map(g => [claimKey(g), g]))
   const byId = new Map(games.map(g => [g.id, g]))
   const out = []
@@ -87,6 +89,7 @@ function pruneClaimed (ids, games) {
     // an old claim stored as a raw source id migrates to the key of the game that id belongs to
     const g = byKey.get(id) ?? byId.get(id)
     if (g) out.push(claimKey(g))
+    else if (partial) out.push(id)
   }
   return [...new Set(out)]
 }
@@ -2095,7 +2098,7 @@ function persistSettings (s) {
     if (state.saveError) { state.saveError = null; renderErrors() }
   }, e => {
     console.error('[saveSettings]', e)
-    state.saveError = `Couldn't save settings: ${String(e).slice(0, 90)}`
+    state.saveError = `Couldn't save settings: ${String(e).slice(0, 400)}`
     renderErrors()
   })
 }
@@ -2255,13 +2258,14 @@ function applyData (data) {
   state.freeLoot     = data.freeLoot     ?? []
   // forget claimed games that left the list; an empty list may be a failed load, so keep them then
   if (state.freeGames.length) {
-    const kept = pruneClaimed(state.claimed, state.freeGames)
+    const kept = pruneClaimed(state.claimed, state.freeGames, data.sourceErrors ?? [])
     if (claimsChanged(state.claimed, kept)) { state.claimed = kept; saveClaimed() }
   }
   state.deals        = data.deals        ?? []
   state.dealsSource  = data.dealsSource  ?? ''
   state.dealsError   = data.dealsError   ?? null
   state.sourceErrors = data.sourceErrors ?? []
+  if (Object.hasOwn(data, 'saveError')) state.saveError = data.saveError
   state.sales        = { steam: [], gog: [], epic: [], ...(data.sales ?? {}) }
   const saleWas = state.liveSale?.key
   state.liveSale     = data.liveSale ?? null
