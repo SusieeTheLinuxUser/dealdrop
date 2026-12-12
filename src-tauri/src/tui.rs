@@ -92,6 +92,7 @@ fn row_text(row: &Row) -> String {
 #[derive(Default)]
 struct Data {
     free: Vec<Row>,
+    free_feeds: [Vec<Free>; 5],
     deals: Vec<Row>,
     sales: Vec<Row>,
     errors: Vec<String>,
@@ -104,6 +105,18 @@ impl Data {
             1 => &self.deals,
             _ => &self.sales,
         }
+    }
+
+    fn update_free(&mut self, feeds: [(&str, sources::R<Vec<Free>>); 5], errors: &mut Vec<String>) {
+        // Cache before deduplication so a failed feed can still supply a shared title.
+        for (cached, (name, result)) in self.free_feeds.iter_mut().zip(feeds) {
+            match result {
+                Ok(items) => *cached = items,
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
+        }
+        let items = self.free_feeds.iter().flatten().cloned().collect();
+        self.free = crate::dedupe_free(items).iter().map(free_row).collect();
     }
 
     async fn refresh(&mut self) {
@@ -119,34 +132,13 @@ impl Data {
             stores::epic_sales(),
         );
         let mut errors = Vec::new();
-        let free_errors_before = errors.len();
-        let mut free_items = Vec::new();
-        match epic {
-            Ok((now, _)) => free_items.extend(now),
-            Err(e) => errors.push(format!("Epic free games: {e}")),
-        }
-        match steam {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free games: {e}")),
-        }
-        match keep {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free to keep: {e}")),
-        }
-        match gamerpower {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("GamerPower giveaways: {e}")),
-        }
-        match weekends {
-            Ok(items) => free_items.extend(items),
-            Err(e) => errors.push(format!("Steam free weekends: {e}")),
-        }
-        if errors.len() == free_errors_before || self.free.is_empty() {
-            self.free = crate::dedupe_free(free_items)
-                .iter()
-                .map(free_row)
-                .collect();
-        }
+        self.update_free([
+            ("Epic free games", epic.map(|(now, _)| now)),
+            ("Steam free games", steam),
+            ("Steam free to keep", keep),
+            ("GamerPower giveaways", gamerpower),
+            ("Steam free weekends", weekends),
+        ], &mut errors);
 
         match hot {
             Ok(items) => self.deals = items.iter().map(deal_row).collect(),
@@ -204,7 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut selected = [0usize; 3];
     terminal.draw(|frame| draw(frame, &data, tab, 0, "Loading…"))?;
     runtime.block_on(data.refresh());
-    let mut status = "Loaded public store data".to_string();
+    let mut status = "Loaded".to_string();
 
     loop {
         terminal.draw(|frame| draw(frame, &data, tab, selected[tab], &status))?;
@@ -228,7 +220,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 status = if data.errors.is_empty() {
                     "Updated".into()
                 } else {
-                    "Some sources failed; showing available data".into()
+                    "Partial update".into()
                 };
                 for (i, sel) in selected.iter_mut().enumerate() {
                     *sel = (*sel).min(data.rows(i).len().saturating_sub(1));
@@ -257,12 +249,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn draw(frame: &mut ratatui::Frame<'_>, data: &Data, tab: usize, selected: usize, status: &str) {
     let area = frame.area();
+    let compact = area.height < 9;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(3),
+            Constraint::Length(if compact { 1 } else { 3 }),
         ])
         .split(area);
     let titles = ["1 Free now", "2 Hot deals", "3 Store sales"];
@@ -320,7 +313,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, data: &Data, tab: usize, selected: usize
         format!("{status}  |  {error}")
     };
     frame.render_widget(
-        Paragraph::new(text).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(text).block(Block::default().borders(if compact { Borders::NONE } else { Borders::ALL })),
         chunks[2],
     );
 }
@@ -387,6 +380,32 @@ mod tests {
         );
         assert_eq!(key_action(KeyEvent::from(KeyCode::Enter)), Action::Open);
         assert_eq!(key_action(KeyEvent::from(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn refresh_keeps_only_failed_feed() {
+        let game = |title: &str| Free { title: title.into(), ..Default::default() };
+        let mut data = Data::default();
+        let mut errors = vec![];
+        for (epic, steam) in [(Ok(vec![game("Cached")]), "Old"), (Err("offline".into()), "New")] {
+            data.update_free([("Epic", epic), ("Steam", Ok(vec![game(steam)])),
+                ("Keep", Ok(vec![])), ("GP", Ok(vec![])), ("Weekend", Ok(vec![]))], &mut errors);
+        }
+        assert_eq!(errors, ["Epic: offline"]);
+        assert_eq!(data.free.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Cached", "New"]);
+    }
+
+    #[test]
+    fn short_terminal_shows_game_and_error() {
+        let data = Data {
+            free: vec![Row { title: "Hades".into(), ..Default::default() }],
+            errors: vec!["Steam free games: offline".into()],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(50, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &data, 0, 0, "Partial update")).unwrap();
+        let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Hades") && screen.contains("Steam free games: offline"), "{screen}");
     }
 
     #[test]
