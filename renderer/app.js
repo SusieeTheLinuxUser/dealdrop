@@ -960,6 +960,8 @@ function closeTargetEditor (editor, btn) {
   editor.parentElement.classList.remove('editing'); editor.remove()
   btn.setAttribute('aria-expanded', 'false')
   if (!state.redrawPending) return btn.focus()
+  // another editor may still be open with an unsaved price: keep the redraw pending until the last one closes
+  if (deferRedraw()) return btn.focus()
   // a poll arrived while the editor was open: show its data now
   state.redrawPending = false
   const list = btn.closest('.deals-list, .wishlist-list')?.id
