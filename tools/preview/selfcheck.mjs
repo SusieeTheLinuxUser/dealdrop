@@ -895,4 +895,35 @@ h.state.redrawPending = false
   assert.equal(navigations, 1, 'no editor open: the page redraws right away')
 }
 
+// closing one of several open price-target editors must not flush the deferred redraw while
+// another editor (and its typed price) is still open
+{
+  let navigations = 0
+  let editorsOpen = 2 // querySelector sees this many .target-editor elements
+  const mkEditor = () => ({ parentElement: { classList: { remove: () => {} } }, remove: () => { editorsOpen-- } })
+  const mkBtn = () => ({ setAttribute: () => {}, focus: () => {}, closest: () => ({ id: 'list-wishlist-all' }), dataset: { targetKey: 'steam:440' } })
+  const ctx = vm.createContext({
+    console,
+    document: {
+      querySelector: sel => sel.includes('.target-editor') && editorsOpen > 0 ? mkEditor() : null,
+      getElementById: () => null,
+    },
+    state: { page: 'wishlist', redrawPending: true },
+    navigate: () => { navigations++ },
+  })
+  vm.runInContext([
+    between('const deferRedraw', '\nfunction setAccounts'),
+    between('function closeTargetEditor', '\nfunction makeTargetEditor'),
+    'globalThis.closeTargetEditor = closeTargetEditor',
+  ].join('\n'), ctx)
+  const close = 'closeTargetEditor(EDITOR, BTN)'
+  ctx.EDITOR = mkEditor(); ctx.BTN = mkBtn()
+  vm.runInContext(close, ctx) // one of two editors closes
+  assert.equal(navigations, 0, 'another editor is still open: the deferred redraw must not run yet')
+  assert.equal(ctx.state.redrawPending, true, 'redrawPending stays set until the last editor closes')
+  vm.runInContext(close, ctx) // the last editor closes
+  assert.equal(navigations, 1, 'the last editor closing flushes the deferred redraw')
+  assert.equal(ctx.state.redrawPending, false)
+}
+
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
