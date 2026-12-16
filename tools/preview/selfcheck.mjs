@@ -831,14 +831,19 @@ h.state.redrawPending = false
 // selecting another wishlist game (the deal panel) must not destroy an open price-target
 // editor either: like a poll, its redraw is deferred while an editor is open
 {
-  let renders = 0
+  let renders = 0, panelRenders = 0, panelShown = 0
   const editorOpen = {}
+  const panel = { style: { set display (v) { if (v === 'block') panelShown++ } } }
   const ctx = vm.createContext({
     console,
     window: { api: { fetchWishlistGameDeals: async () => ({ appId: '440', gameName: 'TF2', steam: null, cheapest: null, checkedAt: 1 }) } },
-    document: { querySelector: sel => sel.includes('.target-editor') ? editorOpen : null },
+    document: {
+      querySelector: sel => sel.includes('.target-editor') ? editorOpen : null,
+      getElementById: id => id === 'wishlist-deal-panel' ? panel : null,
+    },
     state: { selectedWishlistDeal: null, page: 'wishlist', redrawPending: false },
     renderWishlist: () => { renders++ },
+    renderWishlistDealPanel: () => { panelRenders++ },
   })
   vm.runInContext([
     between('const deferRedraw', '\nfunction setAccounts'),
@@ -846,13 +851,16 @@ h.state.redrawPending = false
     'globalThis.selectWishlistGame = selectWishlistGame',
   ].join('\n'), ctx)
   await vm.runInContext("selectWishlistGame({ appId: '440', name: 'TF2' })", ctx)
-  assert.equal(renders, 0, 'an open target editor defers the panel redraw (the typed price survives)')
+  assert.equal(renders, 0, 'an open target editor defers the list redraw (the typed price survives)')
+  assert.equal(panelRenders, 2, 'but the deal panel still updates (loading, then loaded) — the click is not ignored')
+  assert.equal(panelShown, 2, 'and the panel is shown')
   assert.equal(ctx.state.redrawPending, true, 'the redraw runs when the editor closes')
-  // without an editor open the panel renders immediately, as before
+  // without an editor open the whole wishlist renders immediately, as before
   ctx.document.querySelector = () => null
   ctx.state.redrawPending = false
   await vm.runInContext("selectWishlistGame({ appId: '440', name: 'TF2' })", ctx)
-  assert.equal(renders, 2, 'no editor open: the panel renders right away (loading, then loaded)')
+  assert.equal(renders, 2, 'no editor open: the list renders right away (loading, then loaded)')
+  assert.equal(panelRenders, 2, 'no editor open: the panel is rendered by the list redraw, not separately')
 }
 
 // signing out from the sidebar while a price-target editor is open must not wipe it either:
