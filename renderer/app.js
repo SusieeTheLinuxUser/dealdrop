@@ -1100,8 +1100,9 @@ function makeIconBtns (w) {
 async function selectWishlistGame (w) {
   const empty = { loading: false, appId: w.appId, gameName: w.name, steam: null, cheapest: null, checkedAt: Date.now() }
   state.selectedWishlistDeal = { ...empty, loading: true }
-  // a redraw here would close an open target editor and lose what was typed in it
-  if (!deferRedraw()) renderWishlist()
+  // a list redraw would close an open target editor and lose what was typed in it; the deal
+  // panel sits outside the lists, so it still updates while the editor stays open
+  if (deferRedraw()) { const panel = document.getElementById('wishlist-deal-panel'); if (panel) panel.style.display = 'block'; renderWishlistDealPanel() } else renderWishlist()
   // a later click (or a poll that dropped the game) owns the panel now; drop this answer
   const current = () => String(state.selectedWishlistDeal?.appId) === String(w.appId)
   try {
@@ -1113,8 +1114,7 @@ async function selectWishlistGame (w) {
     if (!current()) return
     state.selectedWishlistDeal = empty
   }
-  // a redraw here would close an open target editor and lose what was typed in it
-  if (!deferRedraw()) renderWishlist()
+  if (deferRedraw()) { const panel = document.getElementById('wishlist-deal-panel'); if (panel) panel.style.display = 'block'; renderWishlistDealPanel() } else renderWishlist()
 }
 
 function renderWishlistDealPanel () {
