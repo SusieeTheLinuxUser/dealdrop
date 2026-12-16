@@ -825,4 +825,32 @@ h.state.redrawPending = false
   assert.equal(h.state.reloadPending, false)
 }
 
+
+// selecting another wishlist game (the deal panel) must not destroy an open price-target
+// editor either: like a poll, its redraw is deferred while an editor is open
+{
+  let renders = 0
+  const editorOpen = {}
+  const ctx = vm.createContext({
+    console,
+    window: { api: { fetchWishlistGameDeals: async () => ({ appId: '440', gameName: 'TF2', steam: null, cheapest: null, checkedAt: 1 }) } },
+    document: { querySelector: sel => sel.includes('.target-editor') ? editorOpen : null },
+    state: { selectedWishlistDeal: null, page: 'wishlist', redrawPending: false },
+    renderWishlist: () => { renders++ },
+  })
+  vm.runInContext([
+    between('const deferRedraw', '\nfunction setAccounts'),
+    between('async function selectWishlistGame (', '\nfunction renderWishlistDealPanel'),
+    'globalThis.selectWishlistGame = selectWishlistGame',
+  ].join('\n'), ctx)
+  await vm.runInContext("selectWishlistGame({ appId: '440', name: 'TF2' })", ctx)
+  assert.equal(renders, 0, 'an open target editor defers the panel redraw (the typed price survives)')
+  assert.equal(ctx.state.redrawPending, true, 'the redraw runs when the editor closes')
+  // without an editor open the panel renders immediately, as before
+  ctx.document.querySelector = () => null
+  ctx.state.redrawPending = false
+  await vm.runInContext("selectWishlistGame({ appId: '440', name: 'TF2' })", ctx)
+  assert.equal(renders, 2, 'no editor open: the panel renders right away (loading, then loaded)')
+}
+
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')

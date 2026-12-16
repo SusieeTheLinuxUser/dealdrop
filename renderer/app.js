@@ -1100,7 +1100,8 @@ function makeIconBtns (w) {
 async function selectWishlistGame (w) {
   const empty = { loading: false, appId: w.appId, gameName: w.name, steam: null, cheapest: null, checkedAt: Date.now() }
   state.selectedWishlistDeal = { ...empty, loading: true }
-  renderWishlist()
+  // a redraw here would close an open target editor and lose what was typed in it
+  if (!deferRedraw()) renderWishlist()
   // a later click (or a poll that dropped the game) owns the panel now; drop this answer
   const current = () => String(state.selectedWishlistDeal?.appId) === String(w.appId)
   try {
