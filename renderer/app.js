@@ -2074,7 +2074,7 @@ async function signOutStore (store) {
     state.wishlist = state.wishlist.filter(w => w.store !== store)
     updateBadges()
     renderErrors()
-    navigate(state.page)
+    if (!deferRedraw()) navigate(state.page)
   } catch (e) {
     alert(`${STORES[store]} sign-out failed: ${e}`)
   }

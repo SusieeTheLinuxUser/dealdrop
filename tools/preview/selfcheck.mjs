@@ -491,12 +491,14 @@ assert.equal(h.freeEmptyMessage('Couldn\'t update: offline', 60), 'Free games co
     updateBadges: () => {},
     renderErrors: () => errs.push(1),
     navigate: page => navigated.push(page),
-    state: { wishlist: [{ store: 'gog' }, { store: 'steam' }] },
+    document: { querySelector: () => null }, // no target editor open
+    state: { wishlist: [{ store: 'gog' }, { store: 'steam' }], page: 'wishlist', redrawPending: false },
     console,
   })
   ctx.window = { api: { logout: () => logoutAnswer.fail ? Promise.reject('config locked') : Promise.resolve(logoutAnswer.value) } }
   vm.runInContext([
     between('const STORES = ', '\nfunction storeKeyFor'),
+    between('const deferRedraw', '\nfunction setAccounts'),
     between('async function signOutStore', '\n// A redraw would delete'),
     'globalThis.signOutStore = signOutStore',
   ].join('\n'), ctx)
@@ -851,6 +853,38 @@ h.state.redrawPending = false
   ctx.state.redrawPending = false
   await vm.runInContext("selectWishlistGame({ appId: '440', name: 'TF2' })", ctx)
   assert.equal(renders, 2, 'no editor open: the panel renders right away (loading, then loaded)')
+}
+
+// signing out from the sidebar while a price-target editor is open must not wipe it either:
+// the post-sign-out redraw is deferred, like a poll's
+{
+  let navigations = 0
+  const editorOpen = {}
+  const ctx = vm.createContext({
+    console,
+    alert: () => {},
+    STORES: { steam: 'Steam', gog: 'GOG', epic: 'Epic Games' },
+    window: { api: { logout: async () => ({ steam: null, gog: null, epic: null }) } },
+    document: { querySelector: sel => sel.includes('.target-editor') ? editorOpen : null },
+    state: { page: 'wishlist', wishlist: [{ store: 'steam', appId: '440' }], redrawPending: false },
+    setAccounts: () => {},
+    updateBadges: () => {},
+    renderErrors: () => {},
+    navigate: () => { navigations++ },
+  })
+  vm.runInContext([
+    between('const deferRedraw', '\nfunction setAccounts'),
+    between('async function signOutStore (', '\nconst deferRedraw'),
+    'globalThis.signOutStore = signOutStore',
+  ].join('\n'), ctx)
+  await vm.runInContext("signOutStore('steam')", ctx)
+  assert.equal(navigations, 0, 'an open target editor defers the post-sign-out redraw (the typed price survives)')
+  assert.equal(ctx.state.redrawPending, true, 'the redraw runs when the editor closes')
+  assert.equal(ctx.state.wishlist.length, 0, 'the signed-out store\'s wishlist entries are still dropped')
+  ctx.document.querySelector = () => null
+  ctx.state.redrawPending = false
+  await vm.runInContext("signOutStore('gog')", ctx)
+  assert.equal(navigations, 1, 'no editor open: the page redraws right away')
 }
 
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
