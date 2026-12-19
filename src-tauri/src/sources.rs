@@ -1116,14 +1116,16 @@ const STEAM_LOOKUP_CAP: usize = 250;
 /// How many title matches (GOG/Epic items without a Steam appid) per poll.
 const TITLE_LOOKUP_CAP: usize = 30;
 
-/// The keys the caller needs CheapShark gameIDs for: (Steam appids, normalised titles of the items
+/// The keys the caller needs CheapShark gameIDs for: (Steam appids, store titles of the items
 /// without one), most discounted first and capped like `attach_cheapest_in` — the per-poll cap on
 /// new gameID lookups resolves them in this order. One request per key, cached by the caller in Db.
+/// Titles stay as the store sent them: CheapShark `exact=1` matches punctuation, so a
+/// `norm_title` key ("the witcher 3 wild hunt") misses "The Witcher 3: Wild Hunt".
 pub fn cs_lookup_keys(items: &[WishItem]) -> (Vec<String>, Vec<String>) {
     let apps = most_discounted(items, |w| w.app_id.is_some() && usd_priced(w), STEAM_LOOKUP_CAP)
         .into_iter().filter_map(|i| items[i].app_id.clone()).collect();
     let titles = most_discounted(items, |w| w.app_id.is_none() && usd_priced(w), TITLE_LOOKUP_CAP)
-        .into_iter().map(|i| norm_title(&items[i].name)).filter(|t| !t.is_empty()).collect();
+        .into_iter().map(|i| items[i].name.clone()).filter(|t| !norm_title(t).is_empty()).collect();
     (apps, titles)
 }
 
@@ -1192,7 +1194,7 @@ pub async fn attach_cheapest_in(
     let (title_sel, title_excl) = title_all.split_at(TITLE_LOOKUP_CAP.min(title_all.len()));
     excluded.extend(title_excl.iter().copied());
     for &i in title_sel {
-        match title_games.get(&norm_title(&items[i].name)) {
+        match title_games.get(&items[i].name) {
             Some(Some(g)) => resolved.push((i, g.clone())),
             Some(None) => no_game.push(i),
             None => {}
@@ -2064,6 +2066,29 @@ pub(crate) mod unit {
         assert_eq!(unanswered, vec![0]);
     }
 
+    #[tokio::test]
+    async fn a_title_lookup_answer_is_keyed_by_the_store_title() {
+        use super::{Price, WishItem};
+        use std::collections::HashMap;
+        // The poll caches CheapShark answers under the same key cs_lookup_keys returns. Looking
+        // the answer up by a punctuation-stripped title would drop a found gameID.
+        let mut items = vec![WishItem {
+            store: "gog".into(), id: "1".into(), name: "The Witcher 3: Wild Hunt".into(),
+            price_info: Some(Price { fin: 20.0, discount: 40, currency: Some("USD".into()), ..Default::default() }),
+            ..Default::default()
+        }];
+        let title_games: HashMap<String, Option<String>> = HashMap::from([
+            ("The Witcher 3: Wild Hunt".to_string(), None),
+        ]);
+        let (_, unanswered) = super::attach_cheapest_in(&mut items, HashMap::new(), &HashMap::new(), &title_games).await;
+        assert!(unanswered.is_empty(), "the store title is the lookup key: {unanswered:?}");
+        let stripped: HashMap<String, Option<String>> = HashMap::from([
+            (super::norm_title("The Witcher 3: Wild Hunt"), None),
+        ]);
+        let (_, unanswered) = super::attach_cheapest_in(&mut items, HashMap::new(), &HashMap::new(), &stripped).await;
+        assert_eq!(unanswered, vec![0], "a punctuation-stripped key is not the store title");
+    }
+
     #[test]
     fn wishlist_gameid_lookup_keys_are_capped_and_most_discounted_first() {
         use super::{Price, WishItem};
@@ -2082,12 +2107,28 @@ pub(crate) mod unit {
         ];
         let (apps, titles) = super::cs_lookup_keys(&items);
         assert_eq!(apps, vec!["2", "1"]); // most discounted first
-        assert_eq!(titles, vec!["epic game", "gog game"]);
+        assert_eq!(titles, vec!["Epic Game", "GOG Game"]);
         // the caps bound the `games?ids=` batches (25 ids per request)
         let many = (0..300).map(|i| item(Some(&i.to_string()), "x", (i % 100) as u32, "USD")).collect::<Vec<_>>();
         assert_eq!(super::cs_lookup_keys(&many).0.len(), super::STEAM_LOOKUP_CAP);
         let many_titles = (0..50).map(|i| item(None, &format!("T{i}"), i as u32, "USD")).collect::<Vec<_>>();
         assert_eq!(super::cs_lookup_keys(&many_titles).1.len(), super::TITLE_LOOKUP_CAP);
+    }
+
+    #[test]
+    fn cheapshark_title_lookup_keeps_the_store_title() {
+        use super::{Price, WishItem};
+        // exact=1 matches CheapShark's stored title, punctuation included. A cache key that
+        // stripped ":" / "'" would search "the witcher 3 wild hunt" and miss the game, then
+        // remember that miss for a week — GOG/Epic wishlist rows would lose cheaper-store offers.
+        let item = WishItem {
+            name: "The Witcher 3: Wild Hunt".into(),
+            price_info: Some(Price { discount: 40, currency: Some("USD".into()), fin: 20.0, ..Default::default() }),
+            ..Default::default()
+        };
+        let (_, titles) = super::cs_lookup_keys(&[item]);
+        assert_eq!(titles, vec!["The Witcher 3: Wild Hunt"]);
+        assert_ne!(titles[0], super::norm_title("The Witcher 3: Wild Hunt"));
     }
 
     #[test]

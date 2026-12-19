@@ -105,7 +105,8 @@ struct Db {
     /// Steam appid → CheapShark gameID (`cheapshark_game_for_appid`; `games?steamAppID=` takes a
     /// single appid — a list answers only the first), same week/30-day rules as `proton`.
     cs_appids: HashMap<String, ProtonEntry>,
-    /// Normalised title → CheapShark gameID for wishlist items without a Steam appid, same rules.
+    /// Store title → CheapShark gameID for wishlist items without a Steam appid, same rules.
+    /// Keyed by the title as listed, not `norm_title`: CheapShark `exact=1` needs the punctuation.
     cs_titles: HashMap<String, ProtonEntry>,
 }
 
@@ -1033,7 +1034,7 @@ async fn cs_appid_games(st: &AppState, apps: &[String]) -> HashMap<String, Optio
         |a| async move { cheapshark_game_for_appid(&a).await }).await
 }
 
-/// Normalised title → CheapShark gameID for wishlist items without a Steam appid, from the
+/// Store title → CheapShark gameID for wishlist items without a Steam appid, from the
 /// `cs_titles` cache, same per-poll cap and concurrency (one exact-title request per title).
 async fn cs_title_games(st: &AppState, titles: &[String]) -> HashMap<String, Option<String>> {
     let group = [titles];
