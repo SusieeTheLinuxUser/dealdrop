@@ -926,4 +926,69 @@ h.state.redrawPending = false
   assert.equal(ctx.state.redrawPending, false)
 }
 
+// saving one price-target editor while another is still open must not wipe the other's unsaved
+// input: the redraw stays deferred (like closeTargetEditor) instead of running renderWishlist()
+{
+  const mkEl = () => {
+    const el = {
+      className: '', noValidate: false, tabIndex: 0, innerHTML: '', children: [], handlers: {},
+      setAttribute () {}, append (...c) { this.children.push(...c) },
+      addEventListener (t, fn) { (this.handlers[t] ??= []).push(fn) },
+      querySelector (sel) { return sel === 'input' ? (this._input ??= { value: '', setAttribute () {}, focus () {} }) : null },
+      remove () { this.removed = true; const i = openEditors.indexOf(this); if (i >= 0) openEditors.splice(i, 1) },
+      focus () { this.focused = true },
+      parentElement: null,
+    }
+    return el
+  }
+  let renders = 0, persists = 0, announced = ''
+  const openEditors = [] // the .target-editor forms currently in the (mock) DOM
+  const ctx = vm.createContext({
+    state: { settings: { priceTargets: {} }, page: 'wishlist', redrawPending: false },
+    document: {
+      createElement: () => mkEl(),
+      querySelector: sel => sel.includes('.target-editor') && openEditors.length > 0 ? mkEl() : null,
+      getElementById: () => null,
+    },
+    targetKey: w => `${w.store}:${w.id}`,
+    parseTarget: s => Number(s),
+    fmt$: n => '$' + Number(n).toFixed(2),
+    CSS: { escape: s => s },
+    persistSettings: () => { persists++ },
+    renderWishlist: () => { renders++ },
+    announceStatus: m => { announced = m },
+    closeTargetEditor: () => {},
+  })
+  vm.runInContext([
+    between('const deferRedraw', '\nfunction setAccounts') + '\nglobalThis.deferRedraw = deferRedraw',
+    between('function makeTargetEditor (', '\nconst NEW_TAG') + '\nglobalThis.makeTargetEditor = makeTargetEditor',
+  ].join('\n'), ctx)
+  const w = { store: 'steam', id: '1', name: 'Hades', priceInfo: { currency: 'USD', final: 10 } }
+  const mkBtn = () => ({ closest: () => ({ id: 'list-wishlist-all' }), setAttribute () {}, focus () { this.focused = true }, dataset: { targetKey: 'steam:1' } })
+  // two editors open: saving the first must not re-render (the second editor's typed price survives)
+  const btn1 = mkBtn(), form1 = ctx.makeTargetEditor(w, btn1)
+  openEditors.push(form1, mkEl()) // this editor plus one more still open in another row
+  form1.parentElement = { classList: { remove () {} } }
+  form1.querySelector('input').value = '5'
+  form1.handlers.submit[0]({ preventDefault () {} })
+  assert.equal(persists, 1)
+  // the object lives in the vm realm, so compare its values, not deep-strict the prototype
+  assert.equal(ctx.state.settings.priceTargets['steam:1'], 5)
+  assert.equal(Object.keys(ctx.state.settings.priceTargets).length, 1)
+  assert.equal(renders, 0, 'another editor is open: renderWishlist must not run and wipe its input')
+  assert.equal(ctx.state.redrawPending, true, 'the redraw stays deferred until the last editor closes')
+  assert.equal(form1.removed, true, 'the saved editor closes itself')
+  assert.ok(announced.includes('Hades'))
+  // the last editor open: its save must consume the pending redraw and re-render right away
+  openEditors.length = 0
+  const btn2 = mkBtn(), form2 = ctx.makeTargetEditor(w, btn2)
+  openEditors.push(form2)
+  form2.parentElement = { classList: { remove () {} } }
+  form2.querySelector('input').value = '7'
+  form2.handlers.submit[0]({ preventDefault () {} })
+  assert.equal(renders, 1, 'no other editor open: the list re-renders to show the new target tag')
+  assert.equal(ctx.state.redrawPending, false)
+  assert.equal(ctx.state.settings.priceTargets['steam:1'], 7)
+}
+
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')

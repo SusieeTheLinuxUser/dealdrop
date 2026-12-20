@@ -979,6 +979,12 @@ function makeTargetEditor (w, btn) {
     const list = btn.closest('.deals-list, .wishlist-list')?.id
     state.settings.priceTargets = targets
     persistSettings(state.settings)
+    // Take this editor out before looking for others: a second editor still open (in another
+    // row) keeps the redraw deferred, so renderWishlist() can't wipe its unsaved input.
+    btn.setAttribute('aria-expanded', 'false')
+    form.parentElement.classList.remove('editing')
+    form.remove()
+    if (deferRedraw()) { btn.focus(); announceStatus(message); return } // redrawPending stays set until the last editor closes
     state.redrawPending = false
     renderWishlist()
     document.getElementById(list)?.querySelector(`[data-target-key="${CSS.escape(key)}"]`)?.focus()

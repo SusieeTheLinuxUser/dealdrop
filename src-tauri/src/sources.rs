@@ -633,7 +633,9 @@ fn parse_steam_sales(body: &str) -> R<Vec<Deal>> {
         let title = unescape(t[1].trim());
         if title.is_empty() { continue; }
         let regular = orig.captures(chunk)
-            .and_then(|o| o[1].replace(',', "").parse().ok())
+            // a garbled original (a huge digit run parses to inf in Rust, unlike JSON) must not
+            // survive as the row's "was" price: inf serializes as null and the UI reads "Free"
+            .and_then(|o| o[1].replace(',', "").parse::<f64>().ok().filter(|c| c.is_finite()))
             .unwrap_or(if cut >= 100 { 0.0 } else { price / (1.0 - cut as f64 / 100.0) }); // 100% off: no base to divide
         // A stale original below the final price (or a 100% row with a non-zero final) would
         // invert the display ("Was $0.50, now $5.00, -50%"); parse_steam_items guards the same.
@@ -2599,6 +2601,26 @@ pub(crate) mod unit {
         assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["steam-3", "steam-4"]);
         assert_eq!((v[0].price, v[0].regular), (5.0, 10.0));
         assert_eq!((v[1].price, v[1].regular), (0.0, 10.0)); // a real 100% off keeps its original as "was"
+    }
+
+    #[test]
+    fn a_garbled_huge_original_price_is_derived_not_infinite() {
+        // Rust's f64 parse saturates a 400-digit string to inf (serde_json would reject it, but this
+        // is raw HTML). inf as `regular` would serialize as null and the UI would show "Was Free".
+        let huge = "9".repeat(400);
+        let html = format!(
+            r#"<a data-ds-appid="1"><span class="title">Odd</span><div data-discount="50" data-price-final="500"><div class="discount_original_price">${huge}</div></div></a>
+<a data-ds-appid="2"><span class="title">Fine</span><div data-discount="50" data-price-final="500"><div class="discount_original_price">$10.00</div></div></a>"#
+        );
+        let v = super::parse_steam_sales(&search_body(&html)).unwrap();
+        assert_eq!(v.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["steam-1", "steam-2"]);
+        assert_eq!((v[0].price, v[0].regular), (5.0, 10.0)); // derived from the cut, not inf
+        for d in &v {
+            assert!(d.regular.is_finite() && d.regular >= d.price);
+            // a non-finite f64 serializes as null, which the UI renders as "Free": never send one
+            let json = serde_json::to_value(d).unwrap();
+            assert!(json["regular"].is_number() && json["price"].is_number(), "{json}");
+        }
     }
 
     #[test]
