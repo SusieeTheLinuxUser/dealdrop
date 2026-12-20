@@ -758,7 +758,7 @@ function renderPaged (container, items, pager, key, makeRow, reveal) {
 
 // The empty state must not read "Wishlist is empty" when the load failed: the sidebar error box says why
 function wishlistEmptyMessage (failed, fetchError, steamPrivate, count) {
-  if (steamPrivate) return 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.'
+  if (steamPrivate) return 'Steam’s public API can’t see your wishlist (profile or wishlist not Public). Make it Public in Steam → Privacy Settings.'
   if (failed || fetchError) return 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.'
   return count ? 'No games in this store wishlist.' : 'Wishlist is empty.'
 }

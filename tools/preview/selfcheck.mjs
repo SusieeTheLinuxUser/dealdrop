@@ -468,7 +468,7 @@ assert.equal(h.wishlistEmptyMessage(0, null, false, 0), 'Wishlist is empty.')
 assert.equal(h.wishlistEmptyMessage(0, null, false, 2), 'No games in this store wishlist.')
 assert.equal(h.wishlistEmptyMessage(1, null, false, 0), 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.')
 assert.equal(h.wishlistEmptyMessage(0, 'Couldn\'t update: offline', false, 0), 'Wishlist could not be loaded. See “Something went wrong” in the sidebar, then choose Copy error.', 'a failed check must not read "Wishlist is empty"')
-assert.equal(h.wishlistEmptyMessage(0, null, true, 0), 'Your Steam wishlist is set to Private. Make it Public in Steam → Privacy Settings.')
+assert.equal(h.wishlistEmptyMessage(0, null, true, 0), 'Steam’s public API can’t see your wishlist (profile or wishlist not Public). Make it Public in Steam → Privacy Settings.')
 
 // "No free games right now" is only true when the check worked; a failed check says so instead
 assert.equal(h.freeSourceFailed(['Epic free games: HTTP 500']), true, 'a failed giveaway source makes the empty state say so')
