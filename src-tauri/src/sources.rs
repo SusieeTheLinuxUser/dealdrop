@@ -1352,6 +1352,21 @@ mod live {
         let v = steam_free_to_keep().await.expect("steam free-to-keep");
         println!("steam free-to-keep: {} items, first = {:?}", v.len(), v.first());
     }
+    // The sale and free-weekend consumers share one featuredcategories body; the cat_spotlight
+    // cluster is gone from the live API during major sales, so both must work on whatever
+    // clusters the API returns now. Weekends may legitimately be empty when none is running.
+    #[tokio::test] #[ignore] async fn featured_categories_live() {
+        let fdc = featured_categories().await.expect("featuredcategories");
+        let (on, live) = sale_from_featured(&fdc);
+        println!("sale_from_featured: on={on} live={live:?}");
+        if let Some(l) = &live { assert!(!l.key.is_empty() && !l.name.is_empty(), "{l:?}"); }
+        let ids = steam_free_weekend_ids(&fdc);
+        println!("free weekend ids: {ids:?}");
+        let cards = steam_free_weekends_in(&fdc).await.expect("steam_free_weekends_in");
+        println!("free weekend cards: {}", cards.len());
+        assert_eq!(cards.len(), ids.len());
+        for c in &cards { assert!(c.id.starts_with("steam-fw-") && c.kind == "weekend" && !c.title.is_empty(), "{c:?}"); }
+    }
     #[tokio::test] #[ignore] async fn latest_release_live() {
         let res = send(client().head(format!("{RELEASES}/latest"))).await.expect("GitHub latest release");
         let latest = res.url().as_str().to_owned();
