@@ -377,6 +377,17 @@ fn spotlights(fdc: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// Every item of every category in a featuredcategories body. The live API no longer has a
+/// `cat_spotlight` cluster during major sales, so "Free Weekend" banners are matched wherever
+/// Steam puts them now, not only in the spotlight.
+fn all_featured_items(fdc: &Value) -> Vec<&Value> {
+    fdc.as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .flat_map(|c| c["items"].as_array().into_iter().flatten())
+        .collect()
+}
+
 /// The themed sale advertised by one of Steam's spotlight banners, if any.
 fn sale_from_banners(banners: Vec<Value>) -> Option<LiveSale> {
     static MAJOR: OnceLock<Regex> = OnceLock::new();
@@ -472,11 +483,12 @@ fn free_weekend_cards(ids: Vec<String>, names: &HashMap<String, SteamItem>) -> V
     }).collect()
 }
 
-/// Appids of "Free Weekend" spotlights, plus legacy coming_soon items at 100% off; sorted, unique.
+/// Appids of "Free Weekend" banners (in any category — the spotlight cluster is gone from the live
+/// API during sales), plus legacy coming_soon items at 100% off; sorted, unique.
 fn steam_free_weekend_ids(fdc: &Value) -> Vec<String> {
     static APP: OnceLock<Regex> = OnceLock::new();
     let app_re = re(r"/app/(\d+)", &APP);
-    let mut ids: Vec<String> = spotlights(fdc).iter()
+    let mut ids: Vec<String> = all_featured_items(fdc).into_iter()
         .filter(|b| b["name"].as_str().is_some_and(|n| n.to_lowercase().contains("free weekend")))
         .filter_map(|b| app_re.captures(b["url"].as_str()?).map(|c| c[1].to_string()))
         .collect();
@@ -678,8 +690,11 @@ pub async fn steam_profile_private(steam_id: &str) -> bool {
         .is_ok_and(|x| profile_is_private(&x))
 }
 
+/// Private OR friends-only: both hide the wishlist from the public API, so an empty answer
+/// means "can't see it", not "empty" (the XML spells it `<privacyState>friendsonly</privacyState>`).
 fn profile_is_private(xml: &str) -> bool {
-    xml.to_lowercase().contains("<privacystate>private</privacystate>")
+    let x = xml.to_lowercase();
+    x.contains("<privacystate>private</privacystate>") || x.contains("<privacystate>friendsonly</privacystate>")
 }
 
 /// Returns (name, avatar) from the public profile XML (no API key needed).
@@ -2284,6 +2299,23 @@ pub(crate) mod unit {
     }
 
     #[test]
+    fn free_weekend_banners_are_found_outside_the_spotlight_too() {
+        // The live featuredcategories has no cat_spotlight during major sales; a "Free Weekend"
+        // banner sitting in any other cluster (top sellers, sale hero, …) must still be picked up.
+        let fdc: serde_json::Value = serde_json::from_str(r#"{
+            "top_sellers": {"id":"cat_topsellers","items":[
+                {"name":"Steam Deck","url":"https://store.steampowered.com/app/1675200"},
+                {"name":"Free Weekend: Painkiller","url":"https://store.steampowered.com/app/313120"}
+            ]},
+            "specials": {"id":"cat_specials","items":[{"id":7,"discount_percent":80}]}
+        }"#).unwrap();
+        assert_eq!(super::steam_free_weekend_ids(&fdc), ["313120"]);
+        // a sale banner in another cluster is NOT a free weekend
+        let sale_hero = serde_json::json!({"sale_hero": {"items": [{"name": "Winter Sale", "url": "https://store.steampowered.com/sale/winter2026"}]}});
+        assert!(super::steam_free_weekend_ids(&sale_hero).is_empty());
+    }
+
+    #[test]
     fn free_weekend_cards_get_unique_placeholder_titles_when_a_name_is_missing() {
         // Two weekends at once while the name lookup only partly answered: both cards keep
         // their own title (dedupe is by title), so neither collapses into the other and both
@@ -2332,6 +2364,9 @@ pub(crate) mod unit {
         let plain = "<profile><steamID>Bob</steamID><privacyState>Private</privacyState></profile>";
         assert_eq!(super::parse_steam_profile(plain), Some(("Bob".into(), None)));
         assert!(super::profile_is_private(plain));
+        // Friends-only profiles hide the wishlist from the public API too, so they count as not public
+        assert!(super::profile_is_private("<profile><privacyState>FriendsOnly</privacyState></profile>"));
+        assert!(!super::profile_is_private("<profile><privacyState>public</privacyState></profile>"));
         // Unknown profile: Steam answers with an <error> document
         assert_eq!(super::parse_steam_profile("<response><error><![CDATA[The specified profile could not be found.]]></error></response>"), None);
         assert_eq!(super::parse_steam_profile("<profile><steamID><![CDATA[ ]]></steamID></profile>"), None);

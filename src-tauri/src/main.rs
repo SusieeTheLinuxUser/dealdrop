@@ -457,6 +457,32 @@ fn sale_starting_tomorrow(today: i64) -> Option<&'static Sale> {
     SALES.iter().find(|s| days_from_civil(ymd(s.start)) == today + 1)
 }
 
+/// The announced (non-`est`) calendar sale whose window includes `today` (days since 1970-01-01).
+fn calendar_sale_on(today: i64) -> Option<&'static Sale> {
+    SALES.iter().find(|s| !s.est && days_from_civil(ymd(s.start)) <= today && today <= days_from_civil(ymd(s.end)))
+}
+
+/// Theme key for a calendar sale's name, the same keyword list app.js `saleKey` uses ("Winter Sale" → "winter").
+fn sale_theme_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    ["lunar", "spring", "summer", "halloween", "autumn", "winter"]
+        .into_iter().find(|k| lower.contains(*k)).map(str::to_string).unwrap_or_else(|| "steam-sale".into())
+}
+
+/// Live sale detection combined with the calendar. Steam's featuredcategories no longer carries the
+/// sale spotlight (`cat_spotlight`) during major sales, and the Specials top-10 rarely holds 8+ rows at
+/// 50%+ off, so the API alone answers "no sale" in the middle of one (no "sale started" notice, no sale
+/// theme, no `live_sale`). The announced calendar dates keep the sale "on" for its whole window; the
+/// API's themed banner still wins when present (it carries the sale page URL).
+fn combine_sale(api: (bool, Option<LiveSale>), today: i64) -> (bool, Option<LiveSale>) {
+    let cal = calendar_sale_on(today);
+    (api.0 || cal.is_some(), api.1.or_else(|| cal.map(|s| LiveSale {
+        key: sale_theme_key(s.name),
+        name: s.name.to_string(),
+        url: None,
+    })))
+}
+
 /// ("Steam Winter Sale starts tomorrow", "Dec 17 – Jan 4. Time to check your wishlist.")
 fn sale_soon_notice(sale: &Sale) -> (String, String) {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -648,7 +674,8 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let fdc: tokio::sync::OnceCell<R<Value>> = tokio::sync::OnceCell::new();
     let sale = async {
         match fdc.get_or_init(featured_categories).await {
-            Ok(v) => Ok(sale_from_featured(v)),
+            // The calendar keeps a major sale "on" even when Steam's spotlight no longer advertises it.
+            Ok(v) => Ok(combine_sale(sale_from_featured(v), (now_ms() / 86_400_000) as i64)),
             Err(e) => Err(e.clone()),
         }
     };
@@ -1166,10 +1193,15 @@ fn free_notice(fresh: &[&Free], weekend: bool, proton: &Proton) -> Option<Notice
             title: if weekend { format!("Free weekend: {}", g.title) } else { format!("Free: {}", g.title) },
             body: format!("{} is free on {}!{}", g.title, store_label(&g.source), proton_suffix(&g.app_id, &g.title, proton)),
         }),
-        many => Some(Notice {
-            title: format!("{} free {} available", many.len(), if weekend { "weekend games" } else { "games" }),
-            body: many.iter().map(|g| g.title.as_str()).collect::<Vec<_>>().join(", "),
-        }),
+        many => {
+            // Cap the body like the wishlist/target notices: a long giveaway list would otherwise
+            // build a notification body the OS truncates mid-title or rejects outright.
+            let names: Vec<&str> = many.iter().take(4).map(|g| g.title.as_str()).collect();
+            Some(Notice {
+                title: format!("{} free {} available", many.len(), if weekend { "weekend games" } else { "games" }),
+                body: names.join(", ") + if many.len() > 4 { "…" } else { "" },
+            })
+        }
     }
 }
 
@@ -1895,7 +1927,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSale, answered_rows, days_from_civil, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, prune_sale_keys, prune_deal_ids, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_icon_temp_dir, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
+    use super::{LiveSale, answered_rows, days_from_civil, ymd, calendar_sale_on, sale_theme_key, combine_sale, sale_soon_notice, sale_starting_tomorrow, SALES, clamp_cut, dedupe_free, failure, free_notice, fresh_big_deals, fresh_free, fresh_wishlist, is_hidden, keep_or_fail, carry_cheapest, carry_deal_lowest, normalize_hidden, normalize_targets, target_hits, target_notice, price_failure, prune_seen_free, prune_sale_keys, prune_deal_ids, CS_BLOCKED, normalize_title, priming_plan, remember_big_deals, remember_free, remember_wishlist, restore_by_prefix, safe_https, sale_key, snapshot_live_sale, store_label, tray_counts, tray_icon_temp_dir, tray_tooltip, with_count, wishlist_notice, load_db, proton_suffix, Acct, Db, Deal, Free, Price, Settings, SteamProfile, Tokens, Update, WishItem, accounts, offered_update, same_refresh, BIG_DEAL_CUTS, WISHLIST_CUTS};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
@@ -2221,6 +2253,56 @@ mod tests {
         let winter = on((2026, 12, 16)).unwrap();
         assert_eq!(sale_soon_notice(winter), ("Steam Winter Sale starts tomorrow".into(), "Dec 17 – Jan 4. Time to check your wishlist.".into()));
         assert!(sale_soon_notice(SALES.last().unwrap()).1.starts_with("Expected to start tomorrow (Oct 7 – Oct 14"));
+    }
+
+    #[test]
+    fn calendar_sale_covers_its_whole_window_and_skips_estimates() {
+        let d = |s: &str| days_from_civil(ymd(s));
+        // Winter Sale 2026: live from Dec 17 through its last day Jan 4, off again the day after
+        assert_eq!(calendar_sale_on(d("2026-12-16")).map(|s| s.name), None);
+        assert_eq!(calendar_sale_on(d("2026-12-17")).map(|s| s.name), Some("Winter Sale"));
+        assert_eq!(calendar_sale_on(d("2026-12-20")).map(|s| s.name), Some("Winter Sale")); // mid-sale
+        assert_eq!(calendar_sale_on(d("2027-01-04")).map(|s| s.name), Some("Winter Sale")); // last day
+        assert_eq!(calendar_sale_on(d("2027-01-05")).map(|s| s.name), None);
+        assert_eq!(calendar_sale_on(d("2026-06-25")).map(|s| s.name), Some("Summer Sale"));
+        // the estimated 2027 Autumn Sale never counts as live
+        assert_eq!(calendar_sale_on(d("2027-10-07")).map(|s| s.name), None);
+        assert_eq!(calendar_sale_on(d("2027-10-14")).map(|s| s.name), None);
+    }
+
+    #[test]
+    fn sale_theme_key_matches_the_ui_salekey_list() {
+        assert_eq!(sale_theme_key("Winter Sale"), "winter");
+        assert_eq!(sale_theme_key("Steam Autumn Sale 2026"), "autumn");
+        assert_eq!(sale_theme_key("Lunar New Year Sale"), "lunar");
+        assert_eq!(sale_theme_key("Halloween Sale"), "halloween");
+        assert_eq!(sale_theme_key("Summer Sale"), "summer");
+        assert_eq!(sale_theme_key("Spring Sale"), "spring");
+        assert_eq!(sale_theme_key("Steam Sale"), "steam-sale"); // no keyword: the generic key
+    }
+
+    #[test]
+    fn combine_sale_keeps_a_calendar_sale_on_without_an_api_spotlight() {
+        // Mid Winter Sale 2026: featuredcategories carries no cat_spotlight anymore and the Specials
+        // top-10 has only 3 rows at 50%+ off, so the API alone answers (false, None) — the calendar
+        // must still report the sale as on, with the theme key the UI maps to the winter theme.
+        let mid_sale = days_from_civil(ymd("2026-12-20"));
+        let (on, live) = combine_sale((false, None), mid_sale);
+        assert!(on);
+        let live = live.unwrap();
+        assert_eq!(live.key, "winter");
+        assert_eq!(live.name, "Winter Sale");
+        assert_eq!(live.url, None);
+        // the API's themed banner still wins when present (it carries the sale page URL)
+        let banner = (true, Some(LiveSale { key: "winter".into(), name: "Steam Winter Sale".into(), url: Some("https://store.steampowered.com/sale/winter2026".into()) }));
+        let (on, live) = combine_sale(banner, mid_sale);
+        assert!(on);
+        assert_eq!(live.unwrap().url.as_deref(), Some("https://store.steampowered.com/sale/winter2026"));
+        // outside any calendar window the API answer stands alone
+        let off = days_from_civil(ymd("2026-08-15"));
+        let (on, live) = combine_sale((false, None), off);
+        assert!(!on && live.is_none());
+        assert!(combine_sale((true, None), off).0);
     }
 
     #[test]
@@ -2607,6 +2689,18 @@ mod tests {
         assert_eq!(n.body, "Hades, Control");
         for g in &fresh { seen.insert(g.id.clone(), super::SeenAt { last: 1, absent_since: 0 }); }
         assert!(fresh_free(&games, &games, &seen, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_grouped_free_notice_caps_its_body_like_the_other_notices() {
+        // A long fresh list (e.g. after the seen history aged out) must not build a notification
+        // body the OS truncates mid-title or rejects: first four names, then an ellipsis.
+        let games: Vec<_> = (1..=6).map(|i| game(&format!("gp-{i}"), &format!("Game {i}"), "steam", "free")).collect();
+        let seen = seen_free(&[], 0);
+        let fresh = fresh_free(&games, &games, &seen, &[]);
+        let n = free_notice(&fresh, false, &super::Proton::default()).unwrap();
+        assert_eq!(n.title, "6 free games available");
+        assert_eq!(n.body, "Game 1, Game 2, Game 3, Game 4…");
     }
 
     #[test]
