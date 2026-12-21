@@ -396,7 +396,7 @@ fn sale_from_banners(banners: Vec<Value>) -> Option<LiveSale> {
     // `\bfall\b`: a publisher banner like "Fallout Day Sale" or "Nightfall Sale" is not the Autumn Sale.
     let major = re(r"(?i)(summer|winter|autumn|\bfall\b|spring|lunar|halloween|seasonal).*sale|sale.*(summer|winter|autumn|\bfall\b|spring|lunar|halloween|seasonal)", &MAJOR);
     let major_url = re(r"(?i)/sale/[^/]*(summer|winter|autumn|spring|lunar|halloween)", &MAJOR_URL);
-    let key_re = re(r"(?i)(summer|winter|autumn|\bfall\b|spring|lunar|halloween)", &KEY);
+    let key_re = re(r"(?i)(summer|winter|autumn|\bfall(?:\d+)?\b|spring|lunar|halloween)", &KEY);
 
     // The first banner that names a season: a "Seasonal Sale" banner without one doesn't hide a later themed one.
     banners.into_iter().find_map(|b| {
@@ -404,7 +404,7 @@ fn sale_from_banners(banners: Vec<Value>) -> Option<LiveSale> {
         let hay = format!("{} {}", b["name"].as_str().unwrap_or(""), b["url"].as_str().unwrap_or(""));
         let key = key_re.find(&hay)?.as_str().to_lowercase();
         Some(LiveSale {
-            key: if key == "fall" { "autumn".into() } else { key },
+            key: if key.starts_with("fall") { "autumn".into() } else { key },
             name: s(&b["name"]).unwrap_or_else(|| "Steam Sale".into()),
             url: s(&b["url"]),
         })
@@ -2188,6 +2188,8 @@ pub(crate) mod unit {
         assert_eq!(key("Fallout Day Sale", "https://store.steampowered.com/sale/falloutday"), None);
         assert_eq!(key("Nightfall Sale", "https://store.steampowered.com/developer/nightfall/sale/x"), None);
         assert_eq!(key("Steam Autumn Sale", "https://store.steampowered.com/sale/autumn2026"), Some("autumn".into()));
+        // a year-suffixed fall slug still names the season
+        assert_eq!(key("Seasonal Sale", "https://store.steampowered.com/sale/fall2026"), Some("autumn".into()));
         // a season-less "Seasonal Sale" banner first does not hide the themed one after it
         let two = vec![json!({"name": "Seasonal Sale", "url": "https://store.steampowered.com/sale/seasonal"}),
                        json!({"name": "Steam Winter Sale", "url": "https://store.steampowered.com/sale/winter2026"})];
