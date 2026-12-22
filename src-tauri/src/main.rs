@@ -1439,8 +1439,10 @@ fn prune_sale_keys(seen: &mut HashSet<String>, listed: &[WishItem], errors: &Has
 
 /// Bound the seen-deal history to the current top list (called only when the deals fetch
 /// worked): a deal that left the top 60 while still discounted is forgotten, so it can notify
-/// again if it comes back.
+/// again if it comes back. An empty OK answer is not an empty top list: pruning to it would
+/// forget every seen deal, and the next real list would notify them all again.
 fn prune_deal_ids(seen: &mut HashSet<String>, deals: &[Deal]) {
+    if deals.is_empty() { return; }
     let live: HashSet<&str> = deals.iter().map(|d| d.id.as_str()).collect();
     seen.retain(|id| live.contains(id.as_str()));
 }
@@ -3625,6 +3627,21 @@ mod tests {
         let mut seen = HashSet::from(["a".to_string(), "gone".into()]);
         prune_deal_ids(&mut seen, &[d("a", 90), d("b", 80)]);
         assert_eq!(seen, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn an_empty_ok_deals_list_does_not_forget_the_seen_deals() {
+        // A flaky `[]` with status 200 is not an empty top list: pruning to it would forget every
+        // seen deal, and the next real list would notify them all again (a false alert burst).
+        let d = |id: &str, cut| Deal { id: id.into(), title: id.into(), cut, ..Default::default() };
+        let mut seen: HashSet<String> = ["a".to_string(), "b".into()].into();
+        prune_deal_ids(&mut seen, &[]);
+        assert_eq!(seen.len(), 2, "an empty OK answer keeps the history: {seen:?}");
+        // a non-empty list still prunes (a deal that left the top 60 is forgotten)
+        prune_deal_ids(&mut seen, &[d("a", 90)]);
+        assert_eq!(seen, HashSet::from(["a".to_string()]));
+        // and fresh_big_deals on the next real list does not re-notify the surviving seen deal
+        assert_eq!(fresh_big_deals(&[d("a", 90), d("c", 95)], &seen, &[], 50).iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]
