@@ -185,9 +185,18 @@ fn newer_version(final_url: &str, current: &str) -> Option<String> {
     (tag.len() == 3 && tag > parse(current)?).then(|| tag.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
 }
 
+/// Whether the `/releases/latest` request was actually redirected (GitHub 302s it to the tag
+/// page and 404s when there are no releases, so a 200 without a redirect — a portal's HTML error
+/// page — is not "you're up to date").
+fn redirected_to_release(requested: &str, final_url: &str) -> bool { final_url != requested }
+
 /// The newer release, once this platform's file is attached (Windows/macOS files follow the Linux one).
 pub async fn latest_release() -> R<Option<Update>> {
-    let res = send(update_client().head(format!("{RELEASES}/latest"))).await?;
+    let req = format!("{RELEASES}/latest");
+    let res = send(update_client().head(&req)).await?;
+    if !redirected_to_release(&req, res.url().as_str()) {
+        return Err("GitHub did not redirect to a release tag".into());
+    }
     let Some(version) = newer_version(res.url().as_str(), env!("CARGO_PKG_VERSION")) else { return Ok(None) };
     let file = format!("{RELEASES}/download/v{version}/{}", asset(&version));
     let status = update_client().head(&file).send().await.map_err(|e| e.without_url().to_string())?.status();
@@ -348,8 +357,23 @@ fn parse_steam_items(v: &Value) -> HashMap<String, SteamItem> {
                 money(&bo["original_price_in_cents"]).map(|c| c / 100.0).filter(|o| *o >= fin)
                     .unwrap_or(if discount < 100 { fin / (1.0 - discount as f64 / 100.0) } else { fin })
             };
-            Price { discount, fin, initial, formatted: s(&bo["formatted_final_price"]), currency: Some("USD".into()) }
-        });
+            let formatted = s(&bo["formatted_final_price"]);
+            // The request pins the US store, so a "$" means USD; another symbol in the formatted
+            // price means the reply came in that currency — label it, so the USD-only checks
+            // (price targets, cheaper-elsewhere) skip the row instead of reading cents as dollars.
+            let currency = match formatted.as_deref() {
+                Some(f) => {
+                    // The currency symbol, before or after the digits ("$1.99", "1,99 €")
+                    let sym: String = f.chars().filter(|c| !c.is_ascii_digit() && !matches!(c, ',' | '.' | ' ' | '-')).collect::<String>().trim().to_string();
+                    if sym.is_empty() || sym == "$" || sym.chars().any(|c| c.is_alphabetic()) { "USD".into() } else { sym }
+                }
+                None => "USD".into(),
+            };
+            Price { discount, fin, initial, formatted, currency: Some(currency) }
+            // A $0 final price with no discount is a garbled row, not a free game (free-to-play
+            // apps have no purchase option at all, real giveaways carry 100%): no price, so it
+            // neither shows "Free" nor fires a price target at $0.
+        }).filter(|p| !(p.fin == 0.0 && p.discount == 0));
         let a = &it["assets"];
         let image = a["asset_url_format"].as_str()
             .zip(a["header"].as_str().or(a["small_capsule"].as_str()))
@@ -439,7 +463,8 @@ fn parse_steam_featured(v: &Value) -> Vec<Free> {
     let items = v["large_capsules"].as_array().into_iter().flatten()
         .chain(v["featured_win"].as_array().into_iter().flatten());
     items
-        .filter(|i| i["final_price"] == 0 && i["original_price"].as_u64().unwrap_or(0) > 0)
+        // Prices as numbers or numeric strings: `== 0` on the raw Value would miss "0".
+        .filter(|i| num(&i["final_price"]) == Some(0.0) && num(&i["original_price"]).is_some_and(|p| p > 0.0))
         .filter_map(|i| {
             let id = i["id"].as_u64()?.to_string();
             Some(Free {
@@ -663,6 +688,17 @@ pub async fn steam_wishlist(steam_id: &str) -> R<Vec<WishItem>> {
         "https://api.steampowered.com/IWishlistService/GetWishlist/v1?steamid={steam_id}"
     )).await?);
     let info = if ids.is_empty() { HashMap::new() } else { steam_items(&ids).await? };
+    wishlist_rows(ids, info)
+}
+
+/// Wishlist rows from the id list and the GetItems answer. An id without details keeps a
+/// placeholder name and no price; when NONE of the requested ids has details the reply is not
+/// usable (an error-shaped 200 answer), so the caller keeps the last good rows instead of
+/// blanking every name and price.
+fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> R<Vec<WishItem>> {
+    if !ids.is_empty() && info.is_empty() {
+        return Err("Steam returned no item details for the wishlist".into());
+    }
     Ok(ids.into_iter().map(|id| {
         let it = info.get(&id);
         WishItem {
@@ -678,14 +714,16 @@ pub async fn steam_wishlist(steam_id: &str) -> R<Vec<WishItem>> {
     }).collect())
 }
 
-/// Appids in display order: user-ranked first (by rank), then unranked newest first.
+/// Appids in display order: user-ranked first (by rank), then unranked newest first. A duplicate
+/// appid in the reply lists the game once.
 fn parse_steam_wishlist_ids(v: &Value) -> Vec<String> {
     let mut raw: Vec<(String, u64, u64)> = v["response"]["items"].as_array().into_iter().flatten()
         .filter_map(|i| Some((i["appid"].as_u64()?.to_string(), i["priority"].as_u64().unwrap_or(0), i["date_added"].as_u64().unwrap_or(0))))
         .collect();
     // priority 0 means "unranked" — user-ranked entries first, then newest
     raw.sort_by_key(|(_, p, added)| (*p == 0, *p, std::cmp::Reverse(*added)));
-    raw.into_iter().map(|r| r.0).collect()
+    let mut seen = std::collections::HashSet::new();
+    raw.into_iter().filter(|r| seen.insert(r.0.clone())).map(|r| r.0).collect()
 }
 
 /// Distinguishes "wishlist is empty" from "we can't see it".
@@ -727,10 +765,40 @@ fn parse_steam_profile(xml: &str) -> Option<(String, Option<String>)> {
 /// (free now, coming next) from one request.
 pub async fn epic_free() -> R<(Vec<Free>, Vec<Free>)> {
     let body = get_text_browser("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US").await?;
-    Ok((parse_epic_free(&body)?, parse_epic_upcoming(&body)?))
+    let now = crate::now_ms();
+    Ok((parse_epic_free_at(&body, now)?, parse_epic_upcoming_at(&body, now)?))
 }
 
-fn parse_epic_free(body: &str) -> R<Vec<Free>> {
+#[cfg(test)]
+fn parse_epic_free(body: &str) -> R<Vec<Free>> { parse_epic_free_at(body, crate::now_ms()) }
+#[cfg(test)]
+fn parse_epic_upcoming(body: &str) -> R<Vec<Free>> { parse_epic_upcoming_at(body, crate::now_ms()) }
+
+/// An ISO-8601 stamp ("2026-10-22T15:00:00.000Z") that lies before `now_ms`. A stamp without a
+/// time of day lasts through that day (UTC), like GamerPower's date-only ends; an unreadable
+/// stamp is never "past" (the row is kept, as before). Epic always sends Z; any other zone is
+/// read as UTC.
+fn iso8601_past(stamp: &str, now_ms: u64) -> bool {
+    let Some(date) = stamp.get(..10) else { return false };
+    let (y, m, d) = crate::ymd(date);
+    if y <= 0 { return false }
+    let day = crate::days_from_civil((y, m, d));
+    if day < 0 { return true }
+    if stamp.len() < 16 { return day < now_ms as i64 / 86_400_000 }
+    let part = |a: usize, b: usize| stamp.get(a..b).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let secs = part(11, 13) * 3600 + part(14, 16) * 60 + part(17, 19);
+    day as u64 * 86_400_000 + secs * 1000 < now_ms
+}
+
+/// A 0% window that has not ended yet: however the percentage is spelled ("0", 0, 0.0), and an
+/// end date already in the past does not make the game free now (a stale window lingers in the
+/// list around the weekly switch).
+fn free_window(o: &Value, now_ms: u64) -> bool {
+    num(&o["discountSetting"]["discountPercentage"]) == Some(0.0)
+        && !iso8601_past(o["endDate"].as_str().unwrap_or(""), now_ms)
+}
+
+fn parse_epic_free_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array();
     let current: Vec<_> = elements.into_iter().flatten()
@@ -739,7 +807,7 @@ fn parse_epic_free(body: &str) -> R<Vec<Free>> {
             // any window at 0% makes it free now, like the upcoming parser below.
             let offer = g["promotions"]["promotionalOffers"].as_array()?.iter()
                 .flat_map(|o| o["promotionalOffers"].as_array().into_iter().flatten())
-                .find(|o| o["discountSetting"]["discountPercentage"] == 0)?;
+                .find(|o| free_window(o, now_ms))?;
             Some(Free {
                 id: format!("epic-{}", s(&g["id"])?),
                 title: s(&g["title"])?,
@@ -754,21 +822,21 @@ fn parse_epic_free(body: &str) -> R<Vec<Free>> {
         .collect();
     // An error can leave placeholder games with no promotions in either list.
     if current.is_empty() && v["errors"].as_array().is_some_and(|e| !e.is_empty())
-        && parse_epic_upcoming(body)?.is_empty()
+        && parse_epic_upcoming_at(body, now_ms)?.is_empty()
     {
         return Err("GraphQL errors with no usable offers".into());
     }
     Ok(current)
 }
 
-/// Upcoming offers at 0% (free next); one that is only discounted is skipped.
-fn parse_epic_upcoming(body: &str) -> R<Vec<Free>> {
+/// Upcoming offers at 0% (free next); one that is only discounted or already ended is skipped.
+fn parse_epic_upcoming_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     Ok(v["data"]["Catalog"]["searchStore"]["elements"].as_array().into_iter().flatten()
         .filter_map(|g| {
             let offer = g["promotions"]["upcomingPromotionalOffers"].as_array()?.iter()
                 .flat_map(|o| o["promotionalOffers"].as_array().into_iter().flatten())
-                .find(|o| o["discountSetting"]["discountPercentage"] == 0)?;
+                .find(|o| free_window(o, now_ms))?;
             Some(Free {
                 id: format!("epic-next-{}", s(&g["id"])?),
                 title: s(&g["title"])?,
@@ -834,6 +902,11 @@ fn open_on(mut giveaways: Vec<Free>, today: i64) -> Vec<Free> {
     giveaways
 }
 
+/// A non-negative whole number as u64, given as a JSON number or a numeric string ("3100").
+fn u64_of(v: &Value) -> Option<u64> {
+    num(v).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u64)
+}
+
 fn parse_gamerpower(body: &str, prefix: &str, kind: &str) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     Ok(v.as_array().into_iter().flatten()
@@ -846,10 +919,10 @@ fn parse_gamerpower(body: &str, prefix: &str, kind: &str) -> R<Vec<Free>> {
             let title = gp_title(&s(&g["title"])?);
             if title.is_empty() { return None; }
             Some(Free {
-                id: format!("{prefix}{}", g["id"].as_u64()?),
+                id: format!("{prefix}{}", u64_of(&g["id"])?),
                 title,
                 source: source.into(),
-                app_id: g["steam_appid"].as_u64().filter(|&n| n != 0).map(|n| n.to_string()),
+                app_id: u64_of(&g["steam_appid"]).filter(|&n| n != 0).map(|n| n.to_string()),
                 url: s(&g["open_giveaway_url"]).or(s(&g["open_giveaway"])).unwrap_or_else(|| "#".into()),
                 end_date: end,
                 image: s(&g["thumbnail"]),
@@ -893,9 +966,15 @@ fn parse_gog_product(v: &Value, title: &str) -> Option<String> {
 fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     Ok(v["products"].as_array().into_iter().flatten().filter_map(|p| {
+        // The request pins currencyCode=USD; a row that came back in another currency is skipped:
+        // deal prices print as dollars, so a euro amount would show a wrong price.
+        if s(&p["price"]["finalMoney"]["currency"]).is_some_and(|c| c != "USD") { return None; }
         let price = money(&p["price"]["finalMoney"]["amount"])?;
         let regular = money(&p["price"]["baseMoney"]["amount"])?;
-        let cut: u32 = p["price"]["discount"].as_str()?.trim_start_matches('-').trim_end_matches('%').parse().ok()?;
+        let cut: u32 = match &p["price"]["discount"] {
+            Value::String(t) => t.trim_start_matches('-').trim_end_matches('%').parse().ok()?,
+            other => num(other).map(|n| n.abs().round() as u32)?,
+        };
         if cut == 0 || cut > 100 { return None; }
         if regular < price { return None; } // a base below the final price is a garbled row, not a discount
         Some(Deal {
@@ -1713,6 +1792,9 @@ pub(crate) mod unit {
         serde_json::json!({"results_html": html}).to_string()
     }
 
+    /// Fixed poll time for the Epic fixtures: 2026-10-20 00:00 UTC in ms.
+    fn at(day: (i64, u32, u32)) -> u64 { crate::days_from_civil(day) as u64 * 86_400_000 }
+
     #[test]
     fn steam_free_to_keep_parses_search_html() {
         let html = r#"
@@ -1814,7 +1896,7 @@ pub(crate) mod unit {
                  "promotions":{"promotionalOffers":[{"promotionalOffers":[{"discountSetting":{"discountPercentage":20}}]}]}}
             ]}}}
         }"#;
-        let v = super::parse_epic_free(body).unwrap();
+        let v = super::parse_epic_free_at(body, at((2026, 10, 20))).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id, "epic-offer1");
         assert_eq!(v[0].title, "Control");
@@ -1837,11 +1919,11 @@ pub(crate) mod unit {
                 {"endDate":"2026-12-01T15:00:00.000Z","discountSetting":{"discountPercentage":0}}]}]},
              "keyImages":[{"type":"OfferImageWide","url":"https://cdn.example/wide.jpg"},{"type":"OfferImageTall","url":"https://cdn.example/tall.jpg"}]}
         ]}}}}"#;
-        let v = super::parse_epic_free(body).unwrap();
+        let v = super::parse_epic_free_at(body, at((2026, 10, 20))).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].image.as_deref(), Some("https://cdn.example/wide.jpg"));
         // The upcoming parser falls back the same way
-        let up = super::parse_epic_upcoming(body).unwrap();
+        let up = super::parse_epic_upcoming_at(body, at((2026, 10, 20))).unwrap();
         assert!(up.is_empty());
     }
 
@@ -1855,7 +1937,7 @@ pub(crate) mod unit {
                 {"endDate":"2026-12-01T15:00:00.000Z","discountSetting":{"discountPercentage":20}},
                 {"endDate":"2026-12-08T15:00:00.000Z","discountSetting":{"discountPercentage":0}}]}]}}
         ]}}}}"#;
-        let v = super::parse_epic_free(body).unwrap();
+        let v = super::parse_epic_free_at(body, at((2026, 10, 20))).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id, "epic-o1");
         assert_eq!(v[0].end_date.as_deref(), Some("2026-12-08T15:00:00.000Z"));
@@ -1879,9 +1961,9 @@ pub(crate) mod unit {
                  "promotions":{"promotionalOffers":[],"upcomingPromotionalOffers":[{"promotionalOffers":[{"startDate":"2026-10-22T15:00:00.000Z","endDate":"2026-10-29T15:00:00.000Z","discountSetting":{"discountType":"PERCENTAGE","discountPercentage":50}}]}]}}
             ]}}}
         }"#;
-        let now = super::parse_epic_free(body).unwrap();
+        let now = super::parse_epic_free_at(body, at((2026, 10, 20))).unwrap();
         assert_eq!(now.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-offer1"]);
-        let next = super::parse_epic_upcoming(body).unwrap();
+        let next = super::parse_epic_upcoming_at(body, at((2026, 10, 20))).unwrap();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].id, "epic-next-offer2");
         assert_eq!(next[0].title, "Hades");
@@ -1910,6 +1992,136 @@ pub(crate) mod unit {
         let upcoming = partial.replacen("promotionalOffers", "upcomingPromotionalOffers", 1);
         assert!(super::parse_epic_free(&upcoming).unwrap().is_empty());
         assert_eq!(super::parse_epic_upcoming(&upcoming).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn epic_free_skips_a_window_whose_end_is_past() {
+        // A 0% window whose endDate already passed is not "free now" (a stale window lingers in
+        // the list around the weekly switch): no card, no notification. The percentage may be
+        // a string; a date-only end lasts through that day; a missing/unreadable end is kept.
+        let el = |id: &str, end: Option<&str>, pct: serde_json::Value| {
+            let end = end.map(|e| format!(r#""endDate":"{e}","#)).unwrap_or_default();
+            format!(r#"{{"title":"T{id}","id":"{id}","productSlug":"{id}","promotions":{{"promotionalOffers":[{{"promotionalOffers":[{{{end}"discountSetting":{{"discountPercentage":{pct}}}}}]}}]}}}}"#)
+        };
+        let body = format!(r#"{{"data":{{"Catalog":{{"searchStore":{{"elements":[{},{},{},{},{}]}}}}}}}}"#,
+            el("past", Some("2026-10-19T15:00:00.000Z"), serde_json::json!(0)),
+            el("future_str", Some("2026-10-22T15:00:00.000Z"), serde_json::json!("0")),
+            el("today_date_only", Some("2026-10-20"), serde_json::json!(0.0)),
+            el("yesterday_date_only", Some("2026-10-19"), serde_json::json!(0)),
+            el("no_end", None, serde_json::json!(0)));
+        let v = super::parse_epic_free_at(&body, at((2026, 10, 20))).unwrap();
+        assert_eq!(v.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic-future_str", "epic-today_date_only", "epic-no_end"]);
+        // the upcoming parser applies the same end check
+        let up_body = format!(r#"{{"data":{{"Catalog":{{"searchStore":{{"elements":[{}]}}}}}}}}"#,
+            el("next", Some("2026-10-29T15:00:00.000Z"), serde_json::json!(0)).replacen("promotionalOffers", "upcomingPromotionalOffers", 1));
+        assert_eq!(super::parse_epic_upcoming_at(&up_body, at((2026, 10, 20))).unwrap().len(), 1);
+        let up_past = format!(r#"{{"data":{{"Catalog":{{"searchStore":{{"elements":[{}]}}}}}}}}"#,
+            el("old", Some("2026-10-21T15:00:00.000Z"), serde_json::json!(0)).replacen("promotionalOffers", "upcomingPromotionalOffers", 1));
+        assert!(super::parse_epic_upcoming_at(&up_past, at((2026, 10, 22))).unwrap().is_empty());
+        // the stamp reader itself
+        let now = at((2026, 10, 20)) + 12 * 3_600_000; // 2026-10-20 12:00 UTC
+        assert!(super::iso8601_past("2026-10-20T11:59:59.000Z", now));
+        assert!(!super::iso8601_past("2026-10-20T12:00:00.000Z", now));
+        assert!(!super::iso8601_past("2026-10-20T23:00:00.000Z", now));
+        assert!(super::iso8601_past("2026-10-19", now));       // date-only: before today
+        assert!(!super::iso8601_past("2026-10-20", now));       // date-only: lasts through today
+        assert!(!super::iso8601_past("soon", now));             // unreadable: kept
+        assert!(!super::iso8601_past("", now));
+        assert!(!super::iso8601_past("2026-1", now));
+        assert!(super::iso8601_past("1969-12-31T00:00:00Z", now));
+        assert!(!super::iso8601_past("2026-10-20T15:00:00.000Z", at((2026, 10, 20)))); // future time that day
+    }
+
+    #[test]
+    fn steam_featured_accepts_numeric_string_prices() {
+        use serde_json::json;
+        let v = json!({
+            "large_capsules": [
+                {"id":1,"name":"Gift","final_price":"0","original_price":"1999"},
+                {"id":2,"name":"Still Free","final_price":0,"original_price":"0"},   // permanent F2P: no pair
+                {"id":3,"name":"Paid","final_price":"499","original_price":"999"},
+                {"id":4,"name":"Neg","final_price":"-5","original_price":"100"}
+            ],
+            "featured_win": []
+        });
+        let v = super::parse_steam_featured(&v);
+        assert_eq!(v.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-1"]);
+    }
+
+    #[test]
+    fn steam_items_zero_final_without_a_discount_is_no_price_and_a_foreign_symbol_labels_the_currency() {
+        use serde_json::json;
+        let v = json!({"response": {"store_items": [
+            {"appid":1,"name":"Garbled","best_purchase_option":{"final_price_in_cents":"0","discount_pct":0,"formatted_final_price":"$0.00"}},
+            {"appid":2,"name":"Euro","best_purchase_option":{"final_price_in_cents":"199","original_price_in_cents":"999","discount_pct":80,"formatted_final_price":"1,99 €"}},
+            {"appid":3,"name":"Usual","best_purchase_option":{"final_price_in_cents":"199","original_price_in_cents":"999","discount_pct":80,"formatted_final_price":"$1.99"}},
+            {"appid":4,"name":"No Fmt","best_purchase_option":{"final_price_in_cents":"199","discount_pct":0}}
+        ]}});
+        let m = super::parse_steam_items(&v);
+        // $0 with no discount: not a price (would read "Free" and fire a $0 target)
+        assert!(m["1"].price.is_none());
+        // a non-$ formatted price labels the currency, so USD-only checks skip the row
+        assert_eq!(m["2"].price.as_ref().unwrap().currency.as_deref(), Some("€"));
+        assert_eq!(m["2"].price.as_ref().unwrap().fin, 1.99);
+        assert_eq!(m["3"].price.as_ref().unwrap().currency.as_deref(), Some("USD"));
+        assert_eq!(m["4"].price.as_ref().unwrap().currency.as_deref(), Some("USD")); // no formatted price: the pinned US store
+    }
+
+    #[test]
+    fn steam_wishlist_ids_are_deduped_and_an_empty_details_answer_fails() {
+        use serde_json::json;
+        let v = json!({"response": {"items": [
+            {"appid": 10, "priority": 1, "date_added": 5},
+            {"appid": 10, "priority": 2, "date_added": 9},
+            {"appid": 20, "priority": 0, "date_added": 7},
+            {"appid": "not a number"}
+        ]}});
+        assert_eq!(super::parse_steam_wishlist_ids(&v), ["10", "20"]);
+        // ids came back but GetItems answered none of them: an error, so the poll keeps the last good rows
+        let e = super::wishlist_rows(vec!["10".into()], Default::default()).unwrap_err();
+        assert!(e.contains("no item details"), "{e}");
+        // an empty wishlist (no ids) is a fine empty answer
+        assert!(super::wishlist_rows(vec![], Default::default()).unwrap().is_empty());
+        // a partial answer keeps placeholder rows for the missing ids
+        let info = std::collections::HashMap::from([("10".to_string(), super::SteamItem { name: "Portal".into(), price: None, image: "i".into() })]);
+        let rows = super::wishlist_rows(vec!["10".into(), "20".into()], info).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect::<Vec<_>>(), [("10", "Portal"), ("20", "App 20")]);
+        assert!(rows[1].price_info.is_none());
+    }
+
+    #[test]
+    fn gamerpower_accepts_numeric_string_ids() {
+        let body = r#"[
+            {"id":"3100","title":"Hades (Steam) Giveaway","status":"Active","platforms":"PC, Steam","steam_appid":"1145360","open_giveaway_url":"u"},
+            {"id":3101,"title":"Numeric","status":"Active","platforms":"PC","steam_appid":0},
+            {"id":"garbage","title":"Bad Id","status":"Active","platforms":"PC"}
+        ]"#;
+        let v = super::parse_gamerpower(body, "gp-", "free").unwrap();
+        assert_eq!(v.iter().map(|g| (g.id.as_str(), g.app_id.as_deref())).collect::<Vec<_>>(),
+            [("gp-3100", Some("1145360")), ("gp-3101", None)]);
+    }
+
+    #[test]
+    fn gog_sales_skip_non_usd_rows_and_accept_a_numeric_discount() {
+        let row = |id: &str, cur: &str, disc: serde_json::Value| format!(
+            r#"{{"id":"{id}","title":"T{id}","storeLink":"https://www.gog.com/en/game/t{id}","price":{{"finalMoney":{{"amount":"5.00","currency":"{cur}"}},"baseMoney":{{"amount":"10.00","currency":"{cur}"}},"discount":{disc}}}}}"#);
+        let body = format!(r#"{{"products":[{},{},{}]}}"#,
+            row("1", "USD", serde_json::json!("-50%")),
+            row("2", "EUR", serde_json::json!("-50%")),   // another currency: amounts would print as dollars
+            row("3", "USD", serde_json::json!(-50)));       // a bare number, sign included
+        let v = super::parse_gog_sales(&body).unwrap();
+        assert_eq!(v.iter().map(|d| (d.id.as_str(), d.cut)).collect::<Vec<_>>(), [("gog-1", 50), ("gog-3", 50)]);
+        // no currency field at all: the pinned USD request, kept
+        let plain = r#"{"products":[{"id":"4","title":"T4","storeLink":"https://www.gog.com/en/game/t4","price":{"finalMoney":{"amount":"5.00"},"baseMoney":{"amount":"10.00"},"discount":"-50%"}}]}"#;
+        assert_eq!(super::parse_gog_sales(plain).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_release_check_needs_the_redirect() {
+        let req = format!("{}/latest", super::RELEASES);
+        assert!(super::redirected_to_release(&req, &format!("{}/tag/v0.10.6", super::RELEASES)));
+        // a 200 HTML page served at the requested URL (a portal) is not "up to date"
+        assert!(!super::redirected_to_release(&req, &req));
     }
 
     #[test]
