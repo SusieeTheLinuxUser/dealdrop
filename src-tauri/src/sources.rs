@@ -185,16 +185,17 @@ fn newer_version(final_url: &str, current: &str) -> Option<String> {
     (tag.len() == 3 && tag > parse(current)?).then(|| tag.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
 }
 
-/// Whether the `/releases/latest` request was actually redirected (GitHub 302s it to the tag
-/// page and 404s when there are no releases, so a 200 without a redirect — a portal's HTML error
-/// page — is not "you're up to date").
-fn redirected_to_release(requested: &str, final_url: &str) -> bool { final_url != requested }
+/// Whether the `/releases/latest` request ended at this repository's tag page. GitHub 302s it
+/// there (and 404s when there are no releases), so anything else — a 200 portal page at the
+/// requested URL, a redirect to a login page after a repo rename — is an error, not "up to date".
+fn release_tag_redirect(releases: &str, final_url: &str) -> bool {
+    final_url.starts_with(&format!("{releases}/tag/v"))
+}
 
 /// The newer release, once this platform's file is attached (Windows/macOS files follow the Linux one).
 pub async fn latest_release() -> R<Option<Update>> {
-    let req = format!("{RELEASES}/latest");
-    let res = send(update_client().head(&req)).await?;
-    if !redirected_to_release(&req, res.url().as_str()) {
+    let res = send(update_client().head(format!("{RELEASES}/latest"))).await?;
+    if !release_tag_redirect(RELEASES, res.url().as_str()) {
         return Err("GitHub did not redirect to a release tag".into());
     }
     let Some(version) = newer_version(res.url().as_str(), env!("CARGO_PKG_VERSION")) else { return Ok(None) };
@@ -339,8 +340,19 @@ pub async fn steam_items(ids: &[String]) -> R<HashMap<String, SteamItem>> {
         .buffered(4); // chunk order, 4 at a time
     let mut out = HashMap::new();
     // The first failed chunk fails the call at once, dropping the chunks still in flight.
-    while let Some(r) = results.next().await { out.extend(parse_steam_items(&r?)); }
+    while let Some(r) = results.next().await { out.extend(steam_items_chunk(&r?)?); }
     Ok(out)
+}
+
+/// One GetItems chunk. An answer with no `store_items` (or none for the requested ids) is an
+/// error-shaped 200 reply, not "no details": fail the call, so the wishlist keeps its last good
+/// rows instead of showing placeholder "App N" rows with no price. Entries that came back
+/// without a name (a removed app) are just skipped by the parser and do not fail the chunk.
+fn steam_items_chunk(v: &Value) -> R<HashMap<String, SteamItem>> {
+    match v["response"]["store_items"].as_array() {
+        Some(a) if !a.is_empty() => Ok(parse_steam_items(v)),
+        _ => Err("Steam returned no store items for the requested ids".into()),
+    }
 }
 
 fn parse_steam_items(v: &Value) -> HashMap<String, SteamItem> {
@@ -689,18 +701,13 @@ pub async fn steam_wishlist(steam_id: &str) -> R<Vec<WishItem>> {
         "https://api.steampowered.com/IWishlistService/GetWishlist/v1?steamid={steam_id}"
     )).await?);
     let info = if ids.is_empty() { HashMap::new() } else { steam_items(&ids).await? };
-    wishlist_rows(ids, info)
+    Ok(wishlist_rows(ids, info))
 }
 
-/// Wishlist rows from the id list and the GetItems answer. An id without details keeps a
-/// placeholder name and no price; when NONE of the requested ids has details the reply is not
-/// usable (an error-shaped 200 answer), so the caller keeps the last good rows instead of
-/// blanking every name and price.
-fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> R<Vec<WishItem>> {
-    if !ids.is_empty() && info.is_empty() {
-        return Err("Steam returned no item details for the wishlist".into());
-    }
-    Ok(ids.into_iter().map(|id| {
+/// Wishlist rows from the id list and the GetItems answer; an id without details keeps a
+/// placeholder name and no price (a partially answered chunk is normal, e.g. a removed app).
+fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> Vec<WishItem> {
+    ids.into_iter().map(|id| {
         let it = info.get(&id);
         WishItem {
             store: "steam".into(),
@@ -712,7 +719,7 @@ fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> R<Vec<Wi
             id,
             ..Default::default()
         }
-    }).collect())
+    }).collect()
 }
 
 /// Appids in display order: user-ranked first (by rank), then unranked newest first. A duplicate
@@ -779,18 +786,20 @@ fn parse_epic_upcoming(body: &str) -> R<Vec<Free>> { parse_epic_upcoming_at(body
 /// time of day lasts through that day (UTC), like GamerPower's date-only ends; an unreadable
 /// stamp is never "past" (the row is kept, as before). Epic always sends Z; any other zone is
 /// read as UTC.
-fn iso8601_past(stamp: &str, now_ms: u64) -> bool {
+pub(crate) fn iso8601_past(stamp: &str, now_ms: u64) -> bool {
     let Some(date) = stamp.get(..10) else { return false };
     let (y, m, d) = crate::ymd(date);
-    if y <= 0 { return false }
+    if !(1000..=9999).contains(&y) { return false } // unreadable or absurd year: keep the row
     let day = crate::days_from_civil((y, m, d));
-    if day < 0 { return true }
     if stamp.len() < 16 { return day < now_ms as i64 / 86_400_000 }
     // A time component that is present but unreadable must not read as midnight: keep the row.
     if stamp.as_bytes().get(10) != Some(&b'T') { return false }
     let (Some(h), Some(m), Some(s)) = (stamp.get(11..13), stamp.get(14..16), stamp.get(17..19)) else { return false };
     let (Ok(h), Ok(m), Ok(s)) = (h.parse::<u64>(), m.parse::<u64>(), s.parse::<u64>()) else { return false };
-    day as u64 * 86_400_000 + (h * 3600 + m * 60 + s) * 1000 < now_ms
+    match day.checked_mul(86_400_000).and_then(|d| d.checked_add((h * 3600 + m * 60 + s) as i64 * 1000)) {
+        Some(ms) => ms < now_ms as i64,
+        None => false, // overflow: an absurd date is not "past"
+    }
 }
 
 /// A 0% window that has not ended yet: however the percentage is spelled ("0", 0, 0.0), and an
@@ -896,7 +905,7 @@ fn not_ended(giveaways: Vec<Free>) -> Vec<Free> { open_on(giveaways, (crate::now
 /// unreadable date keeps the giveaway. `today` is days since 1970-01-01, UTC.
 // ponytail: compares whole days because the feed doesn't name a time zone, so one that ended
 // earlier today still shows, as "Ended", until midnight UTC.
-fn open_on(mut giveaways: Vec<Free>, today: i64) -> Vec<Free> {
+pub(crate) fn open_on(mut giveaways: Vec<Free>, today: i64) -> Vec<Free> {
     giveaways.retain(|g| {
         let Some(date) = g.end_date.as_deref().and_then(|e| e.get(..10)) else { return true };
         let (y, m, d) = crate::ymd(date);
@@ -972,10 +981,12 @@ fn parse_gog_product(v: &Value, title: &str) -> Option<String> {
 
 fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    Ok(v["products"].as_array().into_iter().flatten().filter_map(|p| {
+    let n_products = v["products"].as_array().map_or(0, |a| a.len());
+    let mut foreign = 0usize;
+    let out: Vec<Deal> = v["products"].as_array().into_iter().flatten().filter_map(|p| {
         // The request pins currencyCode=USD; a row that came back in another currency is skipped:
         // deal prices print as dollars, so a euro amount would show a wrong price.
-        if s(&p["price"]["finalMoney"]["currency"]).is_some_and(|c| c != "USD") { return None; }
+        if s(&p["price"]["finalMoney"]["currency"]).is_some_and(|c| c != "USD") { foreign += 1; return None; }
         let price = money(&p["price"]["finalMoney"]["amount"])?;
         let regular = money(&p["price"]["baseMoney"]["amount"])?;
         let cut: u32 = match &p["price"]["discount"] {
@@ -993,7 +1004,13 @@ fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
             cut, price, regular,
             ..Default::default()
         })
-    }).collect())
+    }).collect();
+    // Products came back but every one was in another currency: that is a failed reply, not an
+    // empty sales list — fail, so the poll keeps the last good list instead of blanking it.
+    if n_products > 0 && out.is_empty() && foreign == n_products {
+        return Err("GOG answered in a currency other than USD".into());
+    }
+    Ok(out)
 }
 
 // ─── CheapShark rate-limit cooldown ───────────────────────────────────────────
@@ -2037,6 +2054,7 @@ pub(crate) mod unit {
         assert!(!super::iso8601_past("2026-1", now));
         assert!(!super::iso8601_past("2026-10-20Txx:yy:zz.000Z", now)); // unreadable time: not midnight, kept
         assert!(!super::iso8601_past("2026-10-20X15:00:00.000Z", now)); // no 'T': not a stamp, kept
+        assert!(!super::iso8601_past("9999999999T00:00:00.000Z", now)); // absurd year: kept, no overflow
         assert!(super::iso8601_past("1969-12-31T00:00:00Z", now));
         assert!(!super::iso8601_past("2026-10-20T15:00:00.000Z", at((2026, 10, 20)))); // future time that day
     }
@@ -2082,7 +2100,7 @@ pub(crate) mod unit {
     }
 
     #[test]
-    fn steam_wishlist_ids_are_deduped_and_an_empty_details_answer_fails() {
+    fn steam_wishlist_ids_are_deduped_and_details_chunks_are_checked() {
         use serde_json::json;
         let v = json!({"response": {"items": [
             {"appid": 10, "priority": 1, "date_added": 5},
@@ -2091,16 +2109,20 @@ pub(crate) mod unit {
             {"appid": "not a number"}
         ]}});
         assert_eq!(super::parse_steam_wishlist_ids(&v), ["10", "20"]);
-        // ids came back but GetItems answered none of them: an error, so the poll keeps the last good rows
-        let e = super::wishlist_rows(vec!["10".into()], Default::default()).unwrap_err();
-        assert!(e.contains("no item details"), "{e}");
-        // an empty wishlist (no ids) is a fine empty answer
-        assert!(super::wishlist_rows(vec![], Default::default()).unwrap().is_empty());
-        // a partial answer keeps placeholder rows for the missing ids
+        // a details chunk with no store_items (or none for the requested ids) is an error-shaped
+        // 200 answer: the call fails, so the poll keeps the last good wishlist rows
+        assert!(super::steam_items_chunk(&json!({"response": {}})).is_err());
+        assert!(super::steam_items_chunk(&json!({"response": {"store_items": []}})).is_err());
+        assert!(super::steam_items_chunk(&json!({"response": {"store_items": "nope"}})).is_err());
+        // entries present but nameless (a removed app, success:15) do NOT fail the chunk
+        let nameless = super::steam_items_chunk(&json!({"response": {"store_items": [{"appid": 535230, "success": 15}]}})).unwrap();
+        assert!(nameless.is_empty());
+        // a partial answer keeps placeholder rows for the ids without details
         let info = std::collections::HashMap::from([("10".to_string(), super::SteamItem { name: "Portal".into(), price: None, image: "i".into() })]);
-        let rows = super::wishlist_rows(vec!["10".into(), "20".into()], info).unwrap();
+        let rows = super::wishlist_rows(vec!["10".into(), "20".into()], info);
         assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect::<Vec<_>>(), [("10", "Portal"), ("20", "App 20")]);
         assert!(rows[1].price_info.is_none());
+        assert!(super::wishlist_rows(vec![], Default::default()).is_empty());
     }
 
     #[test]
@@ -2136,14 +2158,26 @@ pub(crate) mod unit {
         // no currency field at all: the pinned USD request, kept
         let plain = r#"{"products":[{"id":"4","title":"T4","storeLink":"https://www.gog.com/en/game/t4","price":{"finalMoney":{"amount":"5.00"},"baseMoney":{"amount":"10.00"},"discount":"-50%"}}]}"#;
         assert_eq!(super::parse_gog_sales(plain).unwrap().len(), 1);
+        // products came back but ALL were in another currency: an error, not an empty sales list
+        // (the poll then keeps the last good list instead of silently blanking it)
+        let all_eur = format!(r#"{{"products":[{},{}]}}"#,
+            row("5", "EUR", serde_json::json!("-50%")), row("6", "EUR", serde_json::json!("-30%")));
+        let e = super::parse_gog_sales(&all_eur).unwrap_err();
+        assert!(e.contains("other than USD"), "{e}");
+        // a mixed list is fine: the USD rows parse, the foreign one is skipped
+        let mixed = format!(r#"{{"products":[{},{}]}}"#, row("7", "USD", serde_json::json!("-50%")), row("8", "EUR", serde_json::json!("-50%")));
+        assert_eq!(super::parse_gog_sales(&mixed).unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["gog-7"]);
     }
 
     #[test]
-    fn the_release_check_needs_the_redirect() {
+    fn the_release_check_needs_the_tag_redirect() {
+        assert!(super::release_tag_redirect(super::RELEASES, &format!("{}/tag/v0.10.6", super::RELEASES)));
         let req = format!("{}/latest", super::RELEASES);
-        assert!(super::redirected_to_release(&req, &format!("{}/tag/v0.10.6", super::RELEASES)));
         // a 200 HTML page served at the requested URL (a portal) is not "up to date"
-        assert!(!super::redirected_to_release(&req, &req));
+        assert!(!super::release_tag_redirect(super::RELEASES, &req));
+        // nor is a redirect to a login page or another repo's tag after a rename
+        assert!(!super::release_tag_redirect(super::RELEASES, "https://github.com/login?returnTo=/x"));
+        assert!(!super::release_tag_redirect(super::RELEASES, "https://github.com/SomeoneElse/dealdrop/releases/tag/v9.9.9"));
     }
 
     #[test]

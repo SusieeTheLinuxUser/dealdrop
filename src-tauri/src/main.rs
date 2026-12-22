@@ -762,6 +762,11 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let (sk, sk_ok) = log("Steam free to keep", sk, &prev.free_games, "steam-ftk-");
     let (sw, sw_ok) = log("Steam free weekends", sw, &prev.free_weekends, "steam-fw-");
     let (gp, gp_ok) = log("GamerPower giveaways", gp, &prev.free_games, "gp-");
+    // Restored rows (the source failed this poll) can be giveaways that ended since they were
+    // last observed: don't keep showing them as free now.
+    let now_days = (now_ms() / 86_400_000) as i64;
+    let ef: Vec<Free> = ef.into_iter().filter(|g| g.end_date.as_deref().is_none_or(|e| !iso8601_past(e, now_ms()))).collect();
+    let gp: Vec<Free> = open_on(gp, now_days);
     // The five free-game sources with their rows and whether each answered this poll, for the
     // per-source first-run seed below. Order: giveaways, then weekends. (Owned, not borrowed:
     // this lives across the awaits below.)
@@ -1798,6 +1803,7 @@ async fn wishlist_game_deals(app_id: String, name: String) -> Value {
     let (steam, cheapest) = tokio::join!(steam_items(&ids), cheapest_for_steam_app(&app_id));
     let steam = steam.ok().and_then(|m| m.get(&app_id).and_then(|x| x.price.clone())).map(|p| json!({
         "onSale": p.discount > 0, "discount": p.discount, "final": p.fin, "initial": p.initial, "formatted": p.formatted,
+        "currency": p.currency,
     }));
     json!({ "appId": app_id, "gameName": name, "steam": steam, "cheapest": cheapest.ok().flatten(), "checkedAt": now_ms() })
 }
