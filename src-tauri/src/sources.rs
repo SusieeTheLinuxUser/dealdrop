@@ -363,9 +363,10 @@ fn parse_steam_items(v: &Value) -> HashMap<String, SteamItem> {
             // (price targets, cheaper-elsewhere) skip the row instead of reading cents as dollars.
             let currency = match formatted.as_deref() {
                 Some(f) => {
-                    // The currency symbol, before or after the digits ("$1.99", "1,99 €")
+                    // The currency marker, before or after the digits ("$1.99", "1,99 €",
+                    // "199 RUB", "A$ 1.99"): only a bare "$" (or none) means the pinned US store
                     let sym: String = f.chars().filter(|c| !c.is_ascii_digit() && !matches!(c, ',' | '.' | ' ' | '-')).collect::<String>().trim().to_string();
-                    if sym.is_empty() || sym == "$" || sym.chars().any(|c| c.is_alphabetic()) { "USD".into() } else { sym }
+                    if sym.is_empty() || sym == "$" { "USD".into() } else { sym }
                 }
                 None => "USD".into(),
             };
@@ -785,9 +786,11 @@ fn iso8601_past(stamp: &str, now_ms: u64) -> bool {
     let day = crate::days_from_civil((y, m, d));
     if day < 0 { return true }
     if stamp.len() < 16 { return day < now_ms as i64 / 86_400_000 }
-    let part = |a: usize, b: usize| stamp.get(a..b).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let secs = part(11, 13) * 3600 + part(14, 16) * 60 + part(17, 19);
-    day as u64 * 86_400_000 + secs * 1000 < now_ms
+    // A time component that is present but unreadable must not read as midnight: keep the row.
+    if stamp.as_bytes().get(10) != Some(&b'T') { return false }
+    let (Some(h), Some(m), Some(s)) = (stamp.get(11..13), stamp.get(14..16), stamp.get(17..19)) else { return false };
+    let (Ok(h), Ok(m), Ok(s)) = (h.parse::<u64>(), m.parse::<u64>(), s.parse::<u64>()) else { return false };
+    day as u64 * 86_400_000 + (h * 3600 + m * 60 + s) * 1000 < now_ms
 }
 
 /// A 0% window that has not ended yet: however the percentage is spelled ("0", 0, 0.0), and an
@@ -902,9 +905,13 @@ fn open_on(mut giveaways: Vec<Free>, today: i64) -> Vec<Free> {
     giveaways
 }
 
-/// A non-negative whole number as u64, given as a JSON number or a numeric string ("3100").
+/// A whole id as u64, given as a JSON integer or an integer string ("3100") — exact, not via f64.
 fn u64_of(v: &Value) -> Option<u64> {
-    num(v).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u64)
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
 }
 
 fn parse_gamerpower(body: &str, prefix: &str, kind: &str) -> R<Vec<Free>> {
@@ -2028,6 +2035,8 @@ pub(crate) mod unit {
         assert!(!super::iso8601_past("soon", now));             // unreadable: kept
         assert!(!super::iso8601_past("", now));
         assert!(!super::iso8601_past("2026-1", now));
+        assert!(!super::iso8601_past("2026-10-20Txx:yy:zz.000Z", now)); // unreadable time: not midnight, kept
+        assert!(!super::iso8601_past("2026-10-20X15:00:00.000Z", now)); // no 'T': not a stamp, kept
         assert!(super::iso8601_past("1969-12-31T00:00:00Z", now));
         assert!(!super::iso8601_past("2026-10-20T15:00:00.000Z", at((2026, 10, 20)))); // future time that day
     }
@@ -2055,7 +2064,9 @@ pub(crate) mod unit {
             {"appid":1,"name":"Garbled","best_purchase_option":{"final_price_in_cents":"0","discount_pct":0,"formatted_final_price":"$0.00"}},
             {"appid":2,"name":"Euro","best_purchase_option":{"final_price_in_cents":"199","original_price_in_cents":"999","discount_pct":80,"formatted_final_price":"1,99 €"}},
             {"appid":3,"name":"Usual","best_purchase_option":{"final_price_in_cents":"199","original_price_in_cents":"999","discount_pct":80,"formatted_final_price":"$1.99"}},
-            {"appid":4,"name":"No Fmt","best_purchase_option":{"final_price_in_cents":"199","discount_pct":0}}
+            {"appid":4,"name":"No Fmt","best_purchase_option":{"final_price_in_cents":"199","discount_pct":0}},
+            {"appid":5,"name":"Rubles","best_purchase_option":{"final_price_in_cents":"199","discount_pct":0,"formatted_final_price":"199 RUB"}},
+            {"appid":6,"name":"Aussie","best_purchase_option":{"final_price_in_cents":"199","discount_pct":0,"formatted_final_price":"A$ 1.99"}}
         ]}});
         let m = super::parse_steam_items(&v);
         // $0 with no discount: not a price (would read "Free" and fire a $0 target)
@@ -2065,6 +2076,9 @@ pub(crate) mod unit {
         assert_eq!(m["2"].price.as_ref().unwrap().fin, 1.99);
         assert_eq!(m["3"].price.as_ref().unwrap().currency.as_deref(), Some("USD"));
         assert_eq!(m["4"].price.as_ref().unwrap().currency.as_deref(), Some("USD")); // no formatted price: the pinned US store
+        // alphabetic markers are not USD either ("199 RUB", "A$ 1.99")
+        assert_eq!(m["5"].price.as_ref().unwrap().currency.as_deref(), Some("RUB"));
+        assert_eq!(m["6"].price.as_ref().unwrap().currency.as_deref(), Some("A$"));
     }
 
     #[test]
@@ -2099,6 +2113,14 @@ pub(crate) mod unit {
         let v = super::parse_gamerpower(body, "gp-", "free").unwrap();
         assert_eq!(v.iter().map(|g| (g.id.as_str(), g.app_id.as_deref())).collect::<Vec<_>>(),
             [("gp-3100", Some("1145360")), ("gp-3101", None)]);
+        // exact integers, no f64 round-trip; out-of-range and non-integer strings are rejected
+        use serde_json::json;
+        assert_eq!(super::u64_of(&json!(9007199254740993u64)), Some(9007199254740993));
+        assert_eq!(super::u64_of(&json!("3100")), Some(3100));
+        assert_eq!(super::u64_of(&json!("1e300")), None);
+        assert_eq!(super::u64_of(&json!("-5")), None);
+        assert_eq!(super::u64_of(&json!(3100.5)), None);
+        assert_eq!(super::u64_of(&json!(null)), None);
     }
 
     #[test]
