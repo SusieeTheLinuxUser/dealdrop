@@ -1140,9 +1140,9 @@ function renderWishlistDealPanel () {
     steamPrice.textContent = 'Loading…'
     steamSub.textContent = 'Checking Steam price…'
   } else if (d.steam) {
-    steamPrice.textContent = d.steam.formatted || fmt$(d.steam.final || 0)
+    steamPrice.textContent = d.steam.formatted || fmt$(d.steam.final || 0, d.steam.currency)
     steamSub.textContent = d.steam.onSale
-      ? `Steam sale live: ${d.steam.discount}% off (was ${fmt$(d.steam.initial || 0)}).`
+      ? `Steam sale live: ${d.steam.discount}% off (was ${fmt$(d.steam.initial || 0, d.steam.currency)}).`
       : 'No active Steam discount right now.'
   } else {
     steamPrice.textContent = '-'
