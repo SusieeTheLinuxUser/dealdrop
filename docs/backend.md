@@ -19,7 +19,7 @@ Read this before you change `src-tauri/src/main.rs`. Fetching itself is in [sour
 - One poll runs at a time (`poll_lock`). A second caller waits and gets the finished snapshot.
 - **Every source returns a `Result`.** If one fails, the poll keeps its last good rows and reports the error through `failure()` (cut to 400 characters). Errors land in `Snapshot.source_errors`, `deals_error` (hot deals) or `wishlist_errors`.
 - Old rows are found by id prefix (`restore_by_prefix`). `steam-` is also the start of `steam-ftk-` (free to keep), so restoring one must not swallow the other.
-- Restored rows only show. They never notify (`answered_rows`), and giveaways that ended meanwhile are dropped.
+- Restored wishlist rows never notify (`answered_rows`), and restored free games are already recorded as seen. **A restored hot deal can still notify** if it was never recorded, for example because big-deal alerts were off until now. Restored giveaways that ended meanwhile are dropped.
 - **The UI matches source names by text.** "Epic free games", "Steam free games", "Steam free to keep", "Steam free weekends" and "GamerPower giveaways" in `run_poll` must equal `FREE_SOURCES` in `app.js`. `syncSaleTheme` looks for "Steam sale detection". Rename both sides together.
 - Free DLC & loot is never notified, counted or part of first-run seeding.
 
@@ -28,18 +28,19 @@ Read this before you change `src-tauri/src/main.rs`. Fetching itself is in [sour
 - Every snapshot carries the account generation it was polled at. `fetch_data` and a waiting poll use a stored snapshot only if that is still the current one (`snapshot_is_current`, read under the snapshot lock). Otherwise they poll again, so nobody gets the previous account's wishlist.
 - `account_changed_snapshot` raises the generation and removes that store's wishlist rows in one step. The rest of the last good data stays, in case the next poll fails.
 - **Lock order: snapshot first, then db.** Never the other way round.
-- Wishlist and price-target alerts check the generation, notify and write under one lock (`edit_at`). A poll from before an account change does none of the three.
+- Wishlist and price-target alerts check the generation, notify and write under one lock (`edit_at`). A poll from before an account change neither notifies nor writes.
 - A refreshed token is saved only if the slot still holds the token it started from (`fresh_tokens`). Otherwise a refresh could undo a sign-out.
 
 ## What counts as already seen
 
-`Db` remembers what was announced: `seen_free_ids`, `seen_sale_ids`, `seen_deal_ids`.
+`Db` remembers what was announced: `seen_free_ids`, `seen_sale_ids`, `seen_deal_ids`. Free games are always recorded. Wishlist sales and hot deals are recorded only while their notification is on, and only from the chosen cut up.
 
 - **Hidden games are recorded as seen too** (`remember_free`, `remember_wishlist`, `remember_big_deals`), so unhiding one never announces it as new. `is_hidden` filters notifications, not these records.
 - **Free games:**
   - Each id has a last-seen time and a first-confirmed-absent time. Every poll refreshes the ids it saw, even when another source failed.
-  - An id is forgotten 30 days (`SEEN_FREE_FORGET_MS`) after its first confirmed absence, so a giveaway that repeats months later notifies again. A listed id never ages out, and time with the app closed doesn't count.
-  - Ids are only deleted when every free-game source answered. Above 20,000 ids (`SEEN_FREE_CAP`) only the listed ones are kept.
+  - An id is forgotten 30 days (`SEEN_FREE_FORGET_MS`) after its first confirmed absence, so a giveaway that repeats months later notifies again. A listed id never ages out.
+  - Only a poll where every free-game source answered can start that clock or delete ids. So a closed app never starts it, but once it runs, closed time counts too.
+  - Above 20,000 ids (`SEEN_FREE_CAP`) only the listed ones are kept.
   - In the file, `seenFreeIds` stays a plain list so v0.10.5 can read it after a downgrade. The times are in `seenFreeAt`. Ids without a time count as seen now; ids missing from the list are dropped.
 - **Wishlist sales:** a game is forgotten once its discount is known to be under 5%. A row without a price proves nothing, so it stays seen. A deeper cut doesn't notify again. A game that left the wishlist is forgotten too. Keys of a store that failed or listed nothing are kept (`prune_sale_keys`): an empty answer, such as a private Steam wishlist, is not an empty wishlist.
 - **Hot deals:** pruned to the current list, but only if the fetch worked and the list isn't empty (`prune_deal_ids`). A deal is also forgotten when it drops more than 15 points below the chosen cut.

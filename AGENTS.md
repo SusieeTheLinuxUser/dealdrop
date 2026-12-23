@@ -77,7 +77,7 @@ Steps: [docs/releasing.md](docs/releasing.md). What must not go wrong:
 - **No secrets in the repo.** The app has no API keys. Sign-in tokens live only in the user's `config.json`.
 - **Secrets never go in URLs.** Send them in headers, and strip the URL from `reqwest` errors (`without_url()`): errors reach **Copy error**.
 - **No telemetry.** Outside calls go through `sources.rs` and `stores.rs`; the webview never calls an external API.
-- **Links open only through `open_url`, `open_in_app` and `open_deal_in_app`,** in the user's browser or store app. `safe_https` allows plain `https` with a real hostname: no other schemes, logins, IPs or localhost. Links into a store app (`link()` in `launchers.rs`) accept only that store's own domain and plain ids.
+- **Links open only through `open_url`, `open_in_app` and `open_deal_in_app`,** in the user's browser or store app. `safe_https` allows plain `https` with a real hostname: no other schemes, logins, IPs or localhost. Links into a store app (`link()` in `launchers.rs`) accept only that store's own domain, and check ids and slugs for odd characters.
 - **Never show remote pages inside the app.** The only exception is the stores' own sign-in windows, and those get no access to the backend.
 - Every outside address shown to the user is a clickable link (`<a data-href="https://…">`), hard-coded where possible. Nobody should have to type one.
 - **Sign-in, account and API-key pages:** only the service's official domain, hard-coded. Never build such an address from fetched data or print it as plain text. Fake sites have spread malware that way.
