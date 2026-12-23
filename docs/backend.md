@@ -19,7 +19,7 @@ Read this before you change `src-tauri/src/main.rs`. Fetching itself is in [sour
 - One poll runs at a time (`poll_lock`). A second caller waits and gets the finished snapshot.
 - **Every source returns a `Result`.** If one fails, the poll keeps its last good rows and reports the error through `failure()` (cut to 400 characters). Errors land in `Snapshot.source_errors`, `deals_error` (hot deals) or `wishlist_errors`.
 - Old rows are found by id prefix (`restore_by_prefix`). `steam-` is also the start of `steam-ftk-` (free to keep), so restoring one must not swallow the other.
-- Restored wishlist rows never notify (`answered_rows`), and restored free games are already recorded as seen. **A restored hot deal can still notify** if it was never recorded, for example because big-deal alerts were off until now. Restored giveaways that ended meanwhile are dropped.
+- Restored wishlist rows never notify (`answered_rows`), and restored free games are already recorded as seen. **A restored hot deal can still notify** if it was never recorded, for example because big-deal alerts were off until now. Restored Epic and GamerPower giveaways are dropped once their end date has passed. Steam rows have no end date, so an ended one can stay listed until its source answers again.
 - **The UI matches source names by text.** "Epic free games", "Steam free games", "Steam free to keep", "Steam free weekends" and "GamerPower giveaways" in `run_poll` must equal `FREE_SOURCES` in `app.js`. `syncSaleTheme` looks for "Steam sale detection". Rename both sides together.
 - Free DLC & loot is never notified, counted or part of first-run seeding.
 
@@ -28,7 +28,7 @@ Read this before you change `src-tauri/src/main.rs`. Fetching itself is in [sour
 - Every snapshot carries the account generation it was polled at. `fetch_data` and a waiting poll use a stored snapshot only if that is still the current one (`snapshot_is_current`, read under the snapshot lock). Otherwise they poll again, so nobody gets the previous account's wishlist.
 - `account_changed_snapshot` raises the generation and removes that store's wishlist rows in one step. The rest of the last good data stays, in case the next poll fails.
 - **Lock order: snapshot first, then db.** Never the other way round.
-- Wishlist and price-target alerts check the generation, notify and write under one lock (`edit_at`). A poll from before an account change neither notifies nor writes.
+- Wishlist and price-target alerts check the generation, notify and write under one lock (`edit_at`). So a poll from before an account change can't send or record those. Its other alerts (Steam sale, giveaways, hot deals) don't depend on an account and still go out.
 - A refreshed token is saved only if the slot still holds the token it started from (`fresh_tokens`). Otherwise a refresh could undo a sign-out.
 
 ## What counts as already seen
