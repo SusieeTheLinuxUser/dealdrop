@@ -388,11 +388,14 @@ function saleDateLabel (d, now) {
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC', year: d.getUTCFullYear() === now.getUTCFullYear() ? undefined : 'numeric' })
 }
 
-// SALES dates are whole UTC days and `end` is the last day, so a sale is live through all of it
+// Steam's sales open and close at 10:00 Pacific on those days: 18:00 UTC in winter, 17:00 UTC in
+// daylight saving time (sale_moment_ms in main.rs is the same rule)
+const saleMoment = day => new Date(`${day}T${/-(11|12|01|02)-/.test(day) ? 18 : 17}:00:00Z`)
 function saleState (s, now) {
-  const today = now.toISOString().slice(0, 10)
-  return s.end < today ? 'past' : s.start <= today ? 'live' : 'upcoming'
+  return saleMoment(s.end) <= now ? 'past' : saleMoment(s.start) <= now ? 'live' : 'upcoming'
 }
+// Days until the sale opens, by the user's own calendar: 0 is later today
+const daysToSale = (s, now) => Math.round((saleMoment(s.start).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 86400000)
 
 function fmtChecked (ts) {
   if (!ts) return ''
@@ -1506,7 +1509,7 @@ function renderSalesCalendar () {
 
   const next = SALES.find(s => saleState(s, now) === 'upcoming')
   if (next) {
-    const days = Math.ceil((new Date(next.start) - now) / 86400000)
+    const days = daysToSale(next, now)
     banner.style.cursor = 'pointer'
     banner.setAttribute('role', 'button')
     banner.tabIndex = 0
@@ -1519,8 +1522,8 @@ function renderSalesCalendar () {
         <div class="nsb-sub">${next.est ? 'Estimated — based on past years' : 'Confirmed date'}</div>
       </div>
       <div class="nsb-countdown">
-        <div class="nsb-val">${days}</div>
-        <div class="nsb-lbl">${days === 1 ? 'day' : 'days'} away</div>
+        <div class="nsb-val">${days > 0 ? days : 'Today'}</div>
+        <div class="nsb-lbl">${days > 0 ? (days === 1 ? 'day' : 'days') + ' away' : ''}</div>
       </div>`
     banner.querySelector('.nsb-title').setAttribute('title', next.name)
   } else {

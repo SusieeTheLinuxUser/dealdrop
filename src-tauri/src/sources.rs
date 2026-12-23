@@ -448,11 +448,11 @@ fn sale_from_banners(banners: Vec<Value>) -> Option<LiveSale> {
     })
 }
 
+/// Only a themed banner says a sale is on. The number of Specials at 50%+ off does not: Steam had 8 of
+/// 10 on an ordinary 12 June 2025, and only 2 to 6 during its 2024 Summer and 2026 Winter Sales.
 fn steam_sale_from(fdc: &Value) -> (bool, Option<LiveSale>) {
-    let heavy = fdc["specials"]["items"].as_array().into_iter().flatten()
-        .filter(|i| i["discount_percent"].as_u64().unwrap_or(0) >= 50).count();
     let live = sale_from_banners(spotlights(fdc));
-    (live.is_some() || heavy >= 8, live)
+    (live.is_some(), live)
 }
 
 /// `(sale is on, themed sale)`. `None` when `body` is not a JSON object. A JSON object with
@@ -871,7 +871,8 @@ fn epic_thumb(g: &Value) -> Option<String> {
 
 pub fn epic_url(g: &Value) -> String {
     // Each candidate is checked: Epic sends "" or "[]" in productSlug while a mapping has the real slug.
-    let slug = [&g["productSlug"], &g["catalogNs"]["mappings"][0]["pageSlug"], &g["offerMappings"][0]["pageSlug"], &g["urlSlug"]]
+    // Not urlSlug: it is Epic's internal name, and a mystery game's leads to a page that doesn't exist.
+    let slug = [&g["productSlug"], &g["catalogNs"]["mappings"][0]["pageSlug"], &g["offerMappings"][0]["pageSlug"]]
         .into_iter().find_map(|v| v.as_str().filter(|x| !x.is_empty() && *x != "[]"));
     match slug {
         Some(sl) => format!("https://store.epicgames.com/p/{}", sl.trim_end_matches("/home")),
@@ -2498,18 +2499,15 @@ pub(crate) mod unit {
         assert!(!on);
         assert!(live.is_none());
 
-        let heavy = r#"{"specials":{"items":[
-            {"discount_percent":50},{"discount_percent":50},{"discount_percent":50},{"discount_percent":50},
-            {"discount_percent":50},{"discount_percent":50},{"discount_percent":50},{"discount_percent":50}
+        // Steam's real specials on 12 June 2025 (Internet Archive), two weeks before the Summer Sale:
+        // 8 of 10 at 50%+ off, and still an ordinary week
+        let ordinary = r#"{"specials":{"id":"cat_specials","name":"Specials","items":[
+            {"id":1551360,"discount_percent":50},{"id":886315,"discount_percent":50},{"id":1252652,"discount_percent":75},
+            {"id":2504090,"discount_percent":10},{"id":1622910,"discount_percent":50},{"id":2050650,"discount_percent":50},
+            {"id":235460,"discount_percent":60},{"id":132479,"discount_percent":60},{"id":1229490,"discount_percent":25},
+            {"id":1659040,"discount_percent":60}
         ]}}"#;
-        let (on, live) = super::read_steam_sale(heavy).unwrap();
-        assert!(on);
-        assert!(live.is_none());
-        let seven = r#"{"specials":{"items":[
-            {"discount_percent":50},{"discount_percent":50},{"discount_percent":50},{"discount_percent":50},
-            {"discount_percent":50},{"discount_percent":50},{"discount_percent":50}
-        ]}}"#;
-        let (on, live) = super::read_steam_sale(seven).unwrap();
+        let (on, live) = super::read_steam_sale(ordinary).unwrap();
         assert!(!on);
         assert!(live.is_none());
 
@@ -2670,10 +2668,31 @@ pub(crate) mod unit {
     }
 
     #[test]
+    fn a_mystery_game_opens_epics_free_games_page() {
+        // Epic's real reply on 23 Dec 2026, trimmed. Epic has no page for the mystery game's urlSlug.
+        let body = r#"{"data":{"Catalog":{"searchStore":{"elements":[
+            {"title":"Mystery Game 9 - Holiday Sale 2026","id":"b515df1279a240a493e3841f3e6a0dc3",
+             "productSlug":"[]","urlSlug":"holidaysale-mysterygame9-2026","catalogNs":{"mappings":[]},"offerMappings":[],
+             "promotions":{"promotionalOffers":[],"upcomingPromotionalOffers":[{"promotionalOffers":[
+                {"startDate":"2026-12-24T16:00:00.000Z","endDate":"2026-12-25T16:00:00.000Z","discountSetting":{"discountType":"PERCENTAGE","discountPercentage":0}}]}]}},
+            {"title":"Fortune Seller","id":"86cc1add6fcb4338a3507126ecb8c12b",
+             "productSlug":"fortune-seller-218103","urlSlug":"holidaysale-mysterygame8-2026","catalogNs":{"mappings":[]},"offerMappings":[],
+             "promotions":{"promotionalOffers":[{"promotionalOffers":[
+                {"startDate":"2026-12-23T16:00:00.000Z","endDate":"2026-12-24T16:00:00.000Z","discountSetting":{"discountType":"PERCENTAGE","discountPercentage":0}}]}],"upcomingPromotionalOffers":[]}}
+        ]}}}}"#;
+        let fetched_at = 1_798_068_347_000;
+        let links = |games: Vec<super::Free>| games.into_iter().map(|g| (g.title, g.url)).collect::<Vec<_>>();
+        assert_eq!(links(super::parse_epic_upcoming_at(body, fetched_at).unwrap()),
+            [("Mystery Game 9 - Holiday Sale 2026".into(), "https://store.epicgames.com/free-games".into())]);
+        assert_eq!(links(super::parse_epic_free_at(body, fetched_at).unwrap()),
+            [("Fortune Seller".into(), "https://store.epicgames.com/p/fortune-seller-218103".into())]);
+    }
+
+    #[test]
     fn epic_urls_fall_back_through_slugs() {
         use serde_json::json;
         assert_eq!(super::epic_url(&json!({"productSlug": "[]", "offerMappings": [{"pageSlug": "from-offer"}]})), "https://store.epicgames.com/p/from-offer");
-        assert_eq!(super::epic_url(&json!({"productSlug": "", "urlSlug": "url-slug"})), "https://store.epicgames.com/p/url-slug");
+        assert_eq!(super::epic_url(&json!({"productSlug": "", "urlSlug": "internal-name"})), "https://store.epicgames.com/free-games");
         assert_eq!(super::epic_url(&json!({"title": "Mystery Game"})), "https://store.epicgames.com/free-games");
         // Mystery-game giveaways: a free element with no id is skipped, not an error
         let body = r#"{"data":{"Catalog":{"searchStore":{"elements":[
