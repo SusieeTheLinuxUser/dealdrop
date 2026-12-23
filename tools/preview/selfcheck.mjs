@@ -39,7 +39,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -182,11 +182,14 @@ assert.equal(h.pageSlice([], 100).left, 0)
 
 context.now = new Date('2026-10-18T12:00:00Z')
 assert.equal(vm.runInContext(nextSale, context).name, 'Winter Sale') // Steam Scream is a fest, not listed in SALES
-// the listed end day is still live (Winter Sale ends 2027-01-04), in UTC days
-assert.equal(h.saleState(h.SALES[3], new Date('2027-01-04T20:00:00Z')), 'live')
-assert.equal(h.saleState(h.SALES[3], new Date('2027-01-05T00:00:00Z')), 'past')
-assert.equal(h.saleState(h.SALES[3], new Date('2026-12-16T23:59:00Z')), 'upcoming')
-assert.equal(h.saleState(h.SALES[3], new Date('2026-12-17T00:00:00Z')), 'live')
+// a sale opens and closes at 10:00 Pacific on its first and last day: 18:00 UTC in winter, 17:00 UTC in summer
+assert.equal(h.saleState(h.SALES[3], new Date('2026-12-17T17:59:00Z')), 'upcoming')
+assert.equal(h.saleState(h.SALES[3], new Date('2026-12-17T18:00:00Z')), 'live')
+const winterEnds = 1799085600_000 // when Steam's own Winter Sale 2026 discounts run out (discount_expiration)
+assert.equal(h.saleState(h.SALES[3], new Date(winterEnds - 1)), 'live')
+assert.equal(h.saleState(h.SALES[3], new Date(winterEnds)), 'past')
+assert.equal(h.saleState(h.SALES[1], new Date('2026-06-25T17:00:00Z')), 'live')
+assert.equal(h.saleState(h.SALES[1], new Date('2026-07-09T17:00:00Z')), 'past')
 h.state.lastChecked = Date.now() - 7 * 60_000
 h.updateRefreshAge()
 assert.equal(label.textContent, 'Updated 7 min ago')
@@ -290,8 +293,11 @@ assert.equal(h.startDateLabel('2030-01-01T00:00:00Z').startsWith('Free from '), 
 assert.equal(h.fmtChecked(0), '')
 // The sales calendar prints the listed day in every timezone (UTC midnight is the day before west of Greenwich)
 const tz = process.env.TZ
-for (const zone of ['America/Los_Angeles', 'Pacific/Auckland', 'UTC']) {
+for (const [zone, days] of [['America/Los_Angeles', 1], ['Pacific/Auckland', 1], ['UTC', 0]]) {
   process.env.TZ = zone
+  // the countdown says "Today" on the user's own day, so not yet at 5 pm in Los Angeles the evening before
+  assert.equal(h.daysToSale(h.SALES[3], new Date('2026-12-17T01:00:00Z')), days, zone)
+  assert.equal(h.daysToSale(h.SALES[3], new Date('2026-12-17T17:59:00Z')), 0, zone)
   assert.equal(h.saleDateLabel(new Date('2026-12-17'), new Date('2026-10-18T12:00:00Z')), 'Dec 17', zone)
   assert.equal(h.saleDateLabel(new Date('2027-01-04'), new Date('2026-10-18T12:00:00Z')), 'Jan 4, 2027', zone)
   // the year compares with now's UTC year, not the local one (Auckland is already in 2027 while UTC is still 2026)

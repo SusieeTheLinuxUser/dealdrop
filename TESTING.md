@@ -48,7 +48,7 @@ Short manual test checklist for Windows and macOS. Check each item as you verify
 - [ ] **Wishlist sync**: Wishlist tab displays synced games (Steam wishlist must be set to Public in Steam Privacy Settings).
 
 ## 7. Sale Themes
-- [ ] **Theme activation**: Sale themes (and seasonal effects) are only visible during a live Steam sale (see TODO.md). Check if a sale banner / theme unlocks if a Steam sale is active.
+- [ ] **Theme activation**: Sale themes (and seasonal effects) are only there during a live Steam sale. On the sale's first day in **Calendar**, the first check after 10:00 Pacific (18:00 UTC in winter, 17:00 UTC in summer) switches it on, and Settings → Appearance also lists it, e.g. "Winter Sale · live". After the same hour on the last day it is gone and your own theme is back.
 
 ## 8. Unreleased features (manual checks)
 

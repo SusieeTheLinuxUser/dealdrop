@@ -24,7 +24,8 @@ If it still happens with an always-visible panel, file a new bug with 513815 in 
 ## Release status
 
 - Since the Flatpak move: Linux Flatpak first, then Windows `.msi` and universal macOS `.dmg` from CI.
-- Unverified end to end: sale themes during a live sale; launcher detection on Windows/macOS (desk research says `reg query HKCR\<scheme> /ve` and the app-bundle paths are right, not tested on a real machine). The Epic deep link `store/p/<slug>` is reported valid alongside the documented `store/product/<slug>` (not tested on Epic's launcher).
+- **Sale themes in a live sale: done 2026-12-24** in the Steam Winter Sale, with the release app headless and its clock moved to the sale's first and last hours: the notice and the theme come after 18:00 UTC on 17 December, your own theme is back after 18:00 UTC on 4 January. Steam's reply doesn't name the sale, so the dates in `SALES` decide. Autumn 2027 is still an estimate there (Steam says "TBD"): no "sale started" notice and no theme until its real dates are in `main.rs` and `app.js`.
+- Unverified end to end: launcher detection on Windows/macOS (desk research says `reg query HKCR\<scheme> /ve` and the app-bundle paths are right, not tested on a real machine). The Epic deep link `store/p/<slug>` is reported valid alongside the documented `store/product/<slug>` (not tested on Epic's launcher).
 
 ## Windows window frame (unverified, needs a real Windows machine)
 

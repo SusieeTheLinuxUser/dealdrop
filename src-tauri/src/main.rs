@@ -457,21 +457,21 @@ fn sale_starting_tomorrow(today: i64) -> Option<&'static Sale> {
     SALES.iter().find(|s| days_from_civil(ymd(s.start)) == today + 1)
 }
 
-/// 10:00 Pacific — when Steam's major sales open and close — as UTC ms (17:00 UTC, at most an hour
-/// off across daylight saving). The calendar's dates are whole days; the sale itself is not, so the
-/// window is compared in ms: at UTC midnight of the start day the sale is not open yet and must
-/// not notify or theme, and on the end day the sale closes at 10:00 Pacific, not at UTC midnight.
-const SALE_OPEN_CLOSE_UTC_MS: u64 = 17 * 3_600_000;
+/// When a sale opens or closes on one of the calendar's days: 10:00 Pacific, which is 18:00 UTC in
+/// winter and 17:00 UTC in daylight saving time (`saleMoment` in renderer/app.js is the same rule).
+/// The dates are whole days but the sale is not: before that hour on the first day it must not
+/// notify or theme yet, and after it on the last day it is over.
+// ponytail: the month decides, so a date in the first days of March or November could be an hour
+// off; no Steam sale opens or closes then.
+fn sale_moment_ms(day: &str) -> u64 {
+    let (y, m, d) = ymd(day);
+    let hour_utc = if matches!(m, 11 | 12 | 1 | 2) { 18 } else { 17 };
+    days_from_civil((y, m, d)) as u64 * 86_400_000 + hour_utc * 3_600_000
+}
 
-/// The announced (non-`est`) calendar sale whose window includes `now_ms`: from 10:00 Pacific on
-/// the start day to 10:00 Pacific on the end day.
+/// The announced (non-`est`) calendar sale that is open at `now_ms`.
 fn calendar_sale_on(now_ms: u64) -> Option<&'static Sale> {
-    SALES.iter().find(|s| {
-        if s.est { return false }
-        let start = days_from_civil(ymd(s.start)) as u64 * 86_400_000 + SALE_OPEN_CLOSE_UTC_MS;
-        let end = days_from_civil(ymd(s.end)) as u64 * 86_400_000 + SALE_OPEN_CLOSE_UTC_MS;
-        start <= now_ms && now_ms < end
-    })
+    SALES.iter().find(|s| !s.est && (sale_moment_ms(s.start)..sale_moment_ms(s.end)).contains(&now_ms))
 }
 
 /// Theme key for a calendar sale's name, the same keyword list app.js `saleKey` uses ("Winter Sale" → "winter").
@@ -482,10 +482,9 @@ fn sale_theme_key(name: &str) -> String {
 }
 
 /// Live sale detection combined with the calendar. Steam's featuredcategories no longer carries the
-/// sale spotlight (`cat_spotlight`) during major sales, and the Specials top-10 rarely holds 8+ rows at
-/// 50%+ off, so the API alone answers "no sale" in the middle of one (no "sale started" notice, no sale
-/// theme, no `live_sale`). The announced calendar window keeps the sale "on"; the API's themed banner
-/// still wins when present (it carries the sale page URL).
+/// sale spotlight (`cat_spotlight`) during major sales, so the API alone answers "no sale" in the middle
+/// of one (no "sale started" notice, no sale theme, no `live_sale`). The announced calendar window keeps
+/// the sale "on"; the API's themed banner still wins when present (it carries the sale page URL).
 fn combine_sale(api: (bool, Option<LiveSale>), now_ms: u64) -> (bool, Option<LiveSale>) {
     let cal = calendar_sale_on(now_ms);
     (api.0 || cal.is_some(), api.1.or_else(|| cal.map(|s| LiveSale {
@@ -637,7 +636,8 @@ fn priming_plan(legacy: bool, primed_sources: &HashSet<String>, sources: &[(&str
     (to_seed, games_notify, weekends_notify)
 }
 
-/// What `last_sale_key` stores: the sale's theme key, or a constant when only the generic "sale is on" flag fired.
+/// What `last_sale_key` stores: the sale's theme key. A sale now always has one (from its banner or the calendar);
+/// the generic "steam-sale" is only met in configs saved by older versions.
 fn live_sale_key(live: Option<&LiveSale>) -> &str { live.map_or("steam-sale", |l| l.key.as_str()) }
 
 /// The generic key and a themed key are one sale seen two ways (the banner rotates in and out of
@@ -649,8 +649,8 @@ fn is_new_sale(last: Option<&str>, key: &str) -> bool {
 /// (new `last_sale_key`, new off-poll count) after a sale-detection poll. On "on", the themed
 /// key wins and a generic one doesn't overwrite a themed key (the banner coming back isn't a
 /// new sale). On "off", the key is cleared only after 2+ consecutive off polls: a single off
-/// poll mid-sale (spotlight rotated, heavy-discount count dipped under 8) must not end the
-/// sale and re-send the "sale started" notice when it flips back.
+/// poll mid-sale (spotlight rotated) must not end the sale and re-send the "sale started" notice
+/// when it flips back.
 fn sale_key_after_poll(on: bool, key: &str, last_sale_key: Option<String>, off_polls: u64) -> (Option<String>, u64) {
     if on {
         let set = key != "steam-sale" || last_sale_key.is_none();
@@ -2277,21 +2277,43 @@ mod tests {
 
     #[test]
     fn calendar_sale_window_opens_and_closes_at_10_pacific_and_skips_estimates() {
-        // Steam's major sales open and close at 10:00 Pacific (17:00 UTC ±1h), not at UTC midnight.
+        // Steam's major sales open and close at 10:00 Pacific, not at UTC midnight.
         let ms = |day: &str, hour_utc: u64| days_from_civil(ymd(day)) as u64 * 86_400_000 + hour_utc * 3_600_000;
         let at = |day: &str, h: u64| calendar_sale_on(ms(day, h)).map(|s| s.name);
-        // Winter Sale 2026 (2026-12-17 … 2027-01-04): before 17:00 UTC on the start day it is not on yet
+        // Winter Sale 2026 (2026-12-17 … 2027-01-04): 10:00 Pacific is 18:00 UTC in winter
         assert_eq!(at("2026-12-16", 23), None);
-        assert_eq!(at("2026-12-17", 16), None); // 16:00 UTC: still closed
-        assert_eq!(at("2026-12-17", 18), Some("Winter Sale")); // 18:00 UTC: open
+        assert_eq!(at("2026-12-17", 17), None); // still closed
+        assert_eq!(at("2026-12-17", 18), Some("Winter Sale")); // open
         assert_eq!(at("2026-12-20", 12), Some("Winter Sale")); // mid-sale
-        assert_eq!(at("2027-01-04", 12), Some("Winter Sale")); // end day before 10:00 Pacific
-        assert_eq!(at("2027-01-04", 18), None); // end day after 10:00 Pacific: closed
+        assert_eq!(at("2027-01-04", 17), Some("Winter Sale")); // the last hour
+        assert_eq!(at("2027-01-04", 18), None); // closed
         assert_eq!(at("2027-01-05", 12), None);
-        assert_eq!(at("2026-06-25", 18), Some("Summer Sale"));
+        // Summer Sale 2026: 17:00 UTC in daylight saving time
+        assert_eq!(at("2026-06-25", 16), None);
+        assert_eq!(at("2026-06-25", 17), Some("Summer Sale"));
+        assert_eq!(at("2026-07-09", 16), Some("Summer Sale"));
+        assert_eq!(at("2026-07-09", 17), None);
         // the estimated 2027 Autumn Sale never counts as live
         assert_eq!(at("2027-10-07", 18), None);
         assert_eq!(at("2027-10-14", 12), None);
+    }
+
+    #[test]
+    fn a_calendar_sale_ends_together_with_steams_own_discounts() {
+        // The specials of Steam's real featuredcategories reply on 23 Dec 2026, mid Winter Sale. The reply
+        // names no sale, so the calendar has to: until the second the discounts themselves run out.
+        let reply = serde_json::from_str(r#"{"specials":{"id":"cat_specials","name":"Specials","items":[
+            {"id":1086940,"discount_percent":35,"discount_expiration":1799085600},{"id":1245620,"discount_percent":35,"discount_expiration":1799085600},
+            {"id":2406770,"discount_percent":25,"discount_expiration":1799085600},{"id":1091500,"discount_percent":70,"discount_expiration":1799085600},
+            {"id":1174180,"discount_percent":75,"discount_expiration":1799085600},{"id":3764200,"discount_percent":43,"discount_expiration":1799085600},
+            {"id":1799840,"discount_percent":20,"discount_expiration":1799085600},{"id":3156770,"discount_percent":30,"discount_expiration":1799085600},
+            {"id":5335510,"discount_percent":20,"discount_expiration":1799085600},{"id":1203620,"discount_percent":20,"discount_expiration":1799085600}
+        ]}}"#).unwrap();
+        let sale = |now_ms| combine_sale(super::sale_from_featured(&reply), now_ms).1.map(|l| l.key);
+        assert_eq!(sale(1_799_085_600_000 - 1).as_deref(), Some("winter"));
+        assert_eq!(sale(1_799_085_600_000), None);
+        // the same field in the archived reply of 30 June 2024: the Summer Sale ended at 17:00 UTC
+        assert_eq!(super::sale_moment_ms("2024-07-11"), 1_720_717_200_000);
     }
 
     #[test]
@@ -2307,9 +2329,9 @@ mod tests {
 
     #[test]
     fn combine_sale_keeps_a_calendar_sale_on_without_an_api_spotlight() {
-        // Mid Winter Sale 2026: featuredcategories carries no cat_spotlight anymore and the Specials
-        // top-10 has only 3 rows at 50%+ off, so the API alone answers (false, None) — the calendar
-        // must still report the sale as on, with the theme key the UI maps to the winter theme.
+        // Mid Winter Sale 2026: featuredcategories carries no cat_spotlight anymore, so the API alone
+        // answers (false, None) — the calendar must still report the sale as on, with the theme key
+        // the UI maps to the winter theme.
         let mid_sale = days_from_civil(ymd("2026-12-20")) as u64 * 86_400_000 + 12 * 3_600_000;
         let (on, live) = combine_sale((false, None), mid_sale);
         assert!(on);
@@ -3383,8 +3405,8 @@ mod tests {
 
     #[test]
     fn a_single_off_poll_mid_sale_does_not_end_the_sale() {
-        // U-b: one off poll (spotlight rotated, heavy-discount count dipped) keeps last_sale_key,
-        // so the next on poll is not a new sale and doesn't notify again.
+        // U-b: one off poll (spotlight rotated) keeps last_sale_key, so the next on poll is not a
+        // new sale and doesn't notify again.
         let (k, n) = super::sale_key_after_poll(true, "autumn", None, 0);
         assert_eq!((k.as_deref(), n), (Some("autumn"), 0));
         let (k, n) = super::sale_key_after_poll(false, "steam-sale", k, n);
