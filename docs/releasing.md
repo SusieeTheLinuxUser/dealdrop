@@ -32,7 +32,7 @@ Read this before a release, and before you change `scripts/`, `release.yml`, `fl
 ## Testing a build before publishing
 
 - Build only: `NO_UPLOAD=1 scripts/release-linux.sh`. The bundle lands in `src-tauri/target/flatpak/`.
-- To keep the PC usable meanwhile: `nice -n 10 taskset -c 0-5 scripts/release-linux.sh`. Cargo and flatpak-builder both stay on those cores.
+- To keep the PC usable meanwhile: `NO_UPLOAD=1 nice -n 10 taskset -c 0-5 scripts/release-linux.sh`. Cargo and flatpak-builder both stay on those cores.
 - Test it next to an installed copy:
 
   ```bash
