@@ -461,8 +461,8 @@ fn sale_starting_tomorrow(today: i64) -> Option<&'static Sale> {
 /// winter and 17:00 UTC in daylight saving time (`saleMoment` in renderer/app.js is the same rule).
 /// The dates are whole days but the sale is not: before that hour on the first day it must not
 /// notify or theme yet, and after it on the last day it is over.
-// ponytail: the month decides, so a date in the first days of March or November could be an hour
-// off; no Steam sale opens or closes then.
+// ponytail: the month decides, so a date before mid-March or in the first days of November would be
+// an hour off; no Steam sale opens or closes then, and selfcheck.mjs fails if the calendar gets one.
 fn sale_moment_ms(day: &str) -> u64 {
     let (y, m, d) = ymd(day);
     let hour_utc = if matches!(m, 11 | 12 | 1 | 2) { 18 } else { 17 };

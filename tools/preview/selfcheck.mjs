@@ -13,7 +13,8 @@ function between (start, end) {
 
 const sales = app.match(/const SALES = \[[\s\S]*?\n\]/)?.[0]
 const nextSale = app.match(/const next = (SALES\.find\(s => saleState\(s, now\) === 'upcoming'\))/)?.[1]
-assert(sales && nextSale, 'Could not find the sale data or next-sale expression')
+const liveLabel = app.match(/const isLive = (.+)/)?.[1]
+assert(sales && nextSale && liveLabel, 'Could not find the sale data, the next-sale or the live-label expression')
 const label = { textContent: '', setAttribute () {}, removeAttribute () {} }
 const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null }, URL })
 vm.runInContext([
@@ -39,7 +40,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleMoment, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -190,6 +191,15 @@ assert.equal(h.saleState(h.SALES[3], new Date(winterEnds - 1)), 'live')
 assert.equal(h.saleState(h.SALES[3], new Date(winterEnds)), 'past')
 assert.equal(h.saleState(h.SALES[1], new Date('2026-06-25T17:00:00Z')), 'live')
 assert.equal(h.saleState(h.SALES[1], new Date('2026-07-09T17:00:00Z')), 'past')
+// the month rule behind it would be an hour off in early March and early November: no date in the calendar may be there
+const pacificHour = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23' })
+for (const day of h.SALES.flatMap(s => [s.start, s.end])) assert.equal(pacificHour.format(h.saleMoment(day)), '10', day)
+// an estimated sale is only a guess: the calendar page doesn't call it live, just like the notice
+context.now = new Date('2026-12-24T12:00:00Z')
+for (const est of [false, true]) {
+  context.s = { ...h.SALES[3], est }
+  assert.equal(vm.runInContext(liveLabel, context), !est)
+}
 h.state.lastChecked = Date.now() - 7 * 60_000
 h.updateRefreshAge()
 assert.equal(label.textContent, 'Updated 7 min ago')

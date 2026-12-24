@@ -1540,7 +1540,7 @@ function renderSalesCalendar () {
     const start  = new Date(s.start)
     const end    = new Date(s.end)
     const isPast = saleState(s, now) === 'past'
-    const isLive = saleState(s, now) === 'live'
+    const isLive = saleState(s, now) === 'live' && !s.est // a guessed date is never "live now!"
     const isNext = s === next
     const item   = document.createElement('div')
     item.className = 'timeline-item clickable' + (isPast ? ' past' : '') + (isNext ? ' next' : '')
