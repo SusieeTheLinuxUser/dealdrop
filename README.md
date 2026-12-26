@@ -34,10 +34,10 @@ Optional store sign-in enables wishlist alerts. No API keys or telemetry; DealDr
 - **Wishlist price targets** — set "tell me at or below $X" on a wishlist game for one alert when it (or a cheaper store) gets there (USD prices)
 - **Wishlist links go to the cheapest store** — like deals.gg, a wishlist game that is cheaper elsewhere shows the best offer and opens it
 - **Themes** — 6 built-in themes (Midnight, Lavender, Spooktober, Forest, Graphite, Daylight), optional rounded window corners, plus a **seasonal theme with falling leaves / snow / petals / lanterns that unlocks and switches on automatically while each Steam sale is live** (your own pick is remembered)
-- **Your accounts in the sidebar** — avatar (or store logo), store tag, click to open your profile; a red "Something went wrong" box with a **Copy error** button appears only when a source fails
-- **Open in your launcher** — Steam and Epic, plus GOG Galaxy for GOG games; choose a preference in Settings
+- **Your accounts in the sidebar** — avatar (or store logo), store tag, click to open your profile; a red "Something went wrong" box with a **Copy error** button appears only when something goes wrong
+- **Open in your launcher** — Steam and Epic, plus GOG Galaxy for GOG games; choose a GOG or Epic preference in Settings
 - **Sales calendar** — Steam seasonal sales with countdown; click one to open it in Steam
-- **System tray** — minimizes to tray, polls in the background on your chosen interval; the tray menu jumps to Free now or Wishlist with their counts; optionally starts when you log in, hidden in the tray
+- **System tray** — closes to the tray, polls in the background on your chosen interval; the tray menu jumps to Free now or Wishlist with their counts; optionally starts when you log in, hidden in the tray
 - **Welcome guide and keyboard shortcuts** — quick setup on first run, with shortcuts for common actions (J / K to move between items in lists)
 - **Accessible updates and loading** — live result/refresh feedback and lightweight loading skeletons while the first snapshot arrives
 - **Keyboard-friendly cards** — press Enter on a free game, store sale or hot deal to open its store page; launcher and browser buttons remain available
@@ -45,7 +45,7 @@ Optional store sign-in enables wishlist alerts. No API keys or telemetry; DealDr
 - **Bundled fonts** — DM Sans and DM Mono load locally, with no third-party font requests
 - **Safe settings** — malformed settings are backed up as `config.bad.json`. If DealDrop cannot read `config.json`, it leaves the file alone and pauses saving until restart
 - Native Rust backend (Tauri) — small download, low memory
-- **Updates itself** on Linux: when a new release is out, the sidebar shows **Update to vX.Y.Z**; one click installs it and restarts (Windows/macOS: opens the download page; a copy from the signed Flatpak repo updates through `flatpak update` or your software center). Settings → About → **Check for updates** checks right away
+- **Updates itself** on Linux (Flatpak): when a new release is out, the sidebar shows **Update to vX.Y.Z**; one click installs it and restarts (Windows, macOS and non-Flatpak builds: opens the download page; a copy from the signed Flatpak repo updates through `flatpak update` or your software center). Settings → About → **Check for updates** checks right away
 
 ---
 
@@ -116,7 +116,7 @@ Run the dependency-free renderer helper self-check from the repo root with `node
 DealDrop is designed so **no secrets ever live in the source code**.
 
 - Sign-in tokens are stored locally in the OS config dir (`~/.config/dealdrop/config.json` on Linux), never in the repo
-- Steam login uses OpenID — DealDrop never sees your password, only your public Steam ID
+- Steam login uses OpenID — DealDrop never sees your password, only your public Steam profile (ID, name and avatar)
 - External API calls run in the Rust/Tauri backend; the renderer does not call external APIs
 - No telemetry or analytics; network requests go to Steam, GOG, Epic, GamerPower, CheapShark, ProtonDB (Linux game ratings) and GitHub (update checks and downloads)
 - Full details in [SECURITY.md](SECURITY.md)
