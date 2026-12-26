@@ -39,7 +39,7 @@ Run these inside `src-tauri/`:
 ```bash
 cargo check                                          # fast compile check
 cargo test                                           # unit tests
-cargo test -- --ignored --nocapture --test-threads=1 # live API smoke tests (needs network)
+cargo test sources::live -- --ignored --nocapture --test-threads=1 # live API smoke tests (needs network)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `cargo test` and `node tools/preview/selfcheck.mjs` (from the repo root) on every push to `dev`/`main` and every PR; run both before opening one.
