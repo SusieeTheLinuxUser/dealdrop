@@ -61,7 +61,7 @@ function persistUiPrefs () {
 }
 
 function clearUiPrefs () {
-  try { localStorage.removeItem(UI_PREFS_KEY); localStorage.removeItem(CLAIMED_KEY); localStorage.removeItem(SEEN_KEY) } catch {}
+  try { localStorage.removeItem(UI_PREFS_KEY) } catch {}
 }
 
 // Free-to-keep games the user marked as claimed (UI-only, like the prefs above). Keyed by type +
@@ -283,7 +283,7 @@ function bindListControls (key, inputId, sortId, render, { saleOnlyId, minDiscou
   const input = document.getElementById(inputId)
   const sort = document.getElementById(sortId)
   let timer
-  const update = () => { render(); persistUiPrefs(); announceListResults(key) }
+  const update = () => { if (!deferRedraw()) render(); persistUiPrefs(); announceListResults(key) }
   input.addEventListener('input', () => {
     state.listFilters[key].query = input.value
     clearTimeout(timer); timer = setTimeout(update, 180)
@@ -329,6 +329,7 @@ function showFilterEmpty (emptyEl, key, inputId, minDiscountId, render, message,
     if (saleOnlyId) document.getElementById(saleOnlyId).setAttribute('aria-pressed', 'false')
     render()
     persistUiPrefs(); announceListResults(key)
+    document.getElementById(inputId)?.focus()
   })
   emptyEl.replaceChildren(copy, clear)
 }
@@ -572,6 +573,9 @@ function openSearchDialog () {
   }
   input.addEventListener('input', () => { clearTimeout(searchDialog.timer); searchDialog.timer = setTimeout(update, 180) })
   input.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') {
+      clearTimeout(searchDialog.timer); update()
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       if (results.length) select((active + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length)
@@ -595,15 +599,21 @@ function openSearchResult (r) {
     if (!filteredSorted([r.item], r.page, fields).length) {
       if ('minDiscount' in filters) filters.minDiscount = 0
       if ('onSaleOnly' in filters) filters.onSaleOnly = false
-      if ('shop' in filters) filters.shop = ''
+      if ('shop' in filters && r.item.shop && r.item.shop !== filters.shop) filters.shop = r.item.shop
     }
     document.getElementById(SEARCH_INPUTS[r.page]).value = r.title
   }
   state.revealTitle = r.title // a paged list renders far enough to include the row
   navigate(r.page)
   state.revealTitle = ''
-  const name = [...document.querySelectorAll(`#page-${r.page} .deal-name, #page-${r.page} .wishlist-name, #page-${r.page} .game-title`)]
-    .find(el => el.getAttribute('title') === r.title)
+  const nodes = [...document.querySelectorAll(`#page-${r.page} .deal-name, #page-${r.page} .wishlist-name, #page-${r.page} .game-title`)]
+  const name = nodes.find(el => {
+    if (el.getAttribute('title') !== r.title) return false
+    if (r.page === 'storesales' && r.tab) return el.closest('.deal-row')?.textContent.toLowerCase().includes(String(r.tab))
+    if (r.page === 'wishlist' && r.tab) return el.closest('.wishlist-row')?.textContent.includes(STORES[r.tab] ?? r.tab)
+    if (r.page === 'deals' && r.item?.shop) return el.closest('.deal-row')?.textContent.includes(r.item.shop)
+    return true
+  }) ?? nodes.find(el => el.getAttribute('title') === r.title)
   name?.closest('.deal-row, .wishlist-row, .game-card')?.querySelector('button')?.focus()
 }
 
@@ -809,7 +819,7 @@ function renderWishlist () {
   tabs.style.display = stores.length > 1 ? 'flex' : 'none'
   renderTabList(tabs, ['all', ...stores].map(s => ({
     key: s, text: `${s === 'all' ? 'All' : STORES[s]} (${s === 'all' ? state.wishlist.length : state.wishlist.filter(w => w.store === s).length})`,
-  })), state.wishlistTab, 'Wishlist stores', s => { state.wishlistTab = s; renderWishlist() })
+  })), state.wishlistTab, 'Wishlist stores', s => { if (deferRedraw()) return; state.wishlistTab = s; renderWishlist() })
 
   const items = state.wishlistTab === 'all' ? state.wishlist : state.wishlist.filter(w => w.store === state.wishlistTab)
   const visibleCount = filteredSorted(items, 'wishlist', {
@@ -829,7 +839,7 @@ function renderWishlist () {
       renderSkeletons($('list-wishlist-all'), 'row')
       return
     }
-    const steamOnly = state.wishlistTab === 'steam' || (state.wishlistTab === 'all' && state.accounts.steam && !state.accounts.gog && !state.accounts.epic)
+    const steamOnly = state.wishlistTab === 'steam' || (state.wishlistTab === 'all' && state.accounts.steam)
     // a store tab only counts its own store's failure; All counts any
     const tabFailed = state.wishlistTab === 'all' ? failed.length : failed.some(([s]) => s === state.wishlistTab)
     const message = wishlistEmptyMessage(tabFailed, state.fetchError, steamOnly && state.wishlistPrivate, state.wishlist.length)
@@ -855,7 +865,7 @@ function renderWishlist () {
   onSaleWrap.style.display = onSale.length ? 'block' : 'none'
   const fresh = unseen('wishlist')
   // only rows on the current tab count as seen (hidden titles too, so unhiding one isn't new); a search hides the rest
-  if (state.page === 'wishlist') visibleItems.filter(w => (w.priceInfo?.discount ?? 0) > 0).forEach(w => state.wishlistViewed.add(wishlistKey(w)))
+  // viewed rows are marked in makeWishlistSaleRow / makeWishlistRow, so unpaged rows stay new
   const pageKey = JSON.stringify([state.wishlistTab, filters.query, filters.sort, filters.onSaleOnly])
   const reveal = state.revealTitle && (w => w.name === state.revealTitle)
   renderPaged($('list-wishlist-sale'), onSale, state.wishlistPages.sale, pageKey, w => makeWishlistSaleRow(w, fresh.has(wishlistKey(w))), reveal)
@@ -936,7 +946,7 @@ function protonTag (appId, title) {
 
 function wishlistTargetTag (w) {
   const target = state.settings.priceTargets[targetKey(w)]
-  if (target == null) return ''
+  if (target == null || w.priceInfo?.currency !== 'USD') return ''
   return targetHit(w, target)
     ? ` <span class="target-tag hit" aria-hidden="true">Under target ${fmt$(target)}</span><span class="sr-only"> Under your price target of ${fmt$(target)}.</span>`
     : ` <span class="target-tag" aria-hidden="true">Target ${fmt$(target)}</span><span class="sr-only"> Price target ${fmt$(target)}.</span>`
@@ -1029,6 +1039,7 @@ function makeTargetEditor (w, btn) {
 const NEW_TAG = ' <span class="tag-new" aria-hidden="true">New</span><span class="sr-only"> New.</span>'
 
 function makeWishlistSaleRow (w, isNew = false) {
+  if (state.page === 'wishlist' && (w.priceInfo?.discount ?? 0) > 0) state.wishlistViewed.add(wishlistKey(w))
   const p   = w.priceInfo
   const row = document.createElement('div')
   row.className = 'deal-row'
@@ -1054,6 +1065,7 @@ function makeWishlistSaleRow (w, isNew = false) {
 }
 
 function makeWishlistRow (w, isNew = false) {
+  if (state.page === 'wishlist' && (w.priceInfo?.discount ?? 0) > 0) state.wishlistViewed.add(wishlistKey(w))
   const p      = w.priceInfo
   const onSale = (p?.discount ?? 0) >= 20
   const row    = document.createElement('div')
@@ -1084,7 +1096,7 @@ function makeWishlistRow (w, isNew = false) {
   main.append(thumb, info)
   main.addEventListener('click', () => w.store === 'steam' ? selectWishlistGame(w) : openBrowser(bestUrl(w)))
   const actions = makeIconBtns(w)
-  if (p) actions.prepend(makeTargetBtn(w, row))
+  if (p?.currency === 'USD') actions.prepend(makeTargetBtn(w, row))
   row.append(main, actions)
   return row
 }
@@ -1283,6 +1295,7 @@ function markSeen (page) {
   // First run (nothing stored yet) records every store's sales; later only the tabs the user looked at
   const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales)
     : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist)
+    : page === 'deals' ? filteredSorted(state.deals, 'deals').filter(d => !hiddenTitle(d.title)).map(d => d.id)
     : seenIds(page)
   if (page === 'storesales') state.salesViewed = new Set()
   if (page === 'wishlist') state.wishlistViewed = new Set()
@@ -1309,7 +1322,7 @@ function makeFreeCard (g, tagClass, tagText, claimable = false, hideable = true)
     <div class="game-title">${escHtml(g.title)}</div>
       <div class="price-row">
         <span class="${tagClass}">${tagText}</span>
-        ${g.endDate ? `<span class="time-left">${escHtml(endDateLabel(g.endDate))}</span>` : ''}${protonTag(g.appId, g.title)}
+        ${g.endDate ? `<span class="time-left">${escHtml(endDateLabel(g.endDate))}</span>` : ''}${g.starts ? `<span class="sr-only">${escHtml(startDateLabel(g.starts))}</span>` : ''}${protonTag(g.appId, g.title)}
       </div>
     </div></div>`
   card.appendChild(makeCardOpenButton(g.source, g.url, g.title, [g.endDate && endDateLabel(g.endDate), protonText(g.appId, g.title), claimed && 'Claimed'].filter(Boolean).join('. ')))
@@ -1921,7 +1934,12 @@ function renderSettingsAccounts () {
     const name = gameStoreName(store)
     status.textContent = account ? `${name} — signed in as ${account.name || name + ' user'}` : `${name} — not signed in`
     row.appendChild(status)
-    if (account) {
+    if (!account) {
+      const signIn = document.createElement('button'); signIn.type = 'button'; signIn.className = 'acct-btn'; signIn.textContent = 'Sign in'
+      signIn.setAttribute('aria-label', `Sign in to ${name}`)
+      signIn.addEventListener('click', () => signInStore(store, signIn))
+      row.appendChild(signIn)
+    } else {
       const signOut = document.createElement('button'); signOut.type = 'button'; signOut.className = 'acct-out'; signOut.textContent = 'Sign out'
       signOut.setAttribute('aria-label', `Sign out of ${name}`)
       signOut.addEventListener('click', async () => {
@@ -1980,9 +1998,8 @@ function resetSettings () {
     deals: { query: '', sort: 'discount', minDiscount: 0, shop: '' }, storesales: { query: '', sort: 'discount', minDiscount: 0 },
     wishlist: { query: '', sort: 'discount', onSaleOnly: false },
   }
-  state.claimed = []
-  state.seen = parseSeen(null)
   clearUiPrefs()
+  ;['deals-search', 'sales-search', 'wishlist-search'].forEach(id => { const el = document.getElementById(id); if (el) el.value = '' })
 }
 
 // ─── Navigation ───────────────────────────────────────────────────────────────
@@ -2172,13 +2189,16 @@ function renderErrors () {
 
 async function copyError () {
   const btn = document.getElementById('btn-copy-error')
+  let ok = false
   try {
     await navigator.clipboard.writeText(lastErrorText)
+    ok = true
   } catch {
     const ta = document.createElement('textarea') // older webviews only allow copy via a selection
     ta.value = lastErrorText
-    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove()
+    document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove()
   }
+  if (!ok) { announceStatus('Could not copy the error'); return }
   if (btn) { btn.textContent = 'Copied ✓'; setTimeout(() => { btn.textContent = 'Copy error' }, 1500) }
   announceStatus('Copied')
 }
@@ -2283,7 +2303,7 @@ function applyData (data) {
   state.liveSale     = data.liveSale ?? null
   syncSaleTheme()
   // Settings isn't re-rendered by a poll, but its "· live" chip must follow a sale starting or ending
-  if (state.page === 'settings' && state.liveSale?.key !== saleWas) renderThemeGrid()
+  if (state.page === 'settings' && (state.liveSale?.key !== saleWas || !document.querySelector('#theme-grid .theme-chip.active'))) renderThemeGrid()
   state.wishlist     = data.wishlist ?? []
   state.proton       = data.proton ?? {}
   state.steamIds     = data.steamIds ?? {}
