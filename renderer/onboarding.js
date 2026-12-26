@@ -151,7 +151,7 @@
         row.appendChild(status)
         if (!account) { const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget)); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
         body.appendChild(row)
-        if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 1) {
+        if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 0) {
           const pref = key === 'gog' ? 'launcherGog' : 'launcherEpic', label = document.createElement('label'); label.className = 'onboarding-pref'
           const shortName = name === 'Epic Games' ? 'Epic' : name
           label.textContent = 'Open ' + shortName + ' games in '
@@ -171,12 +171,13 @@
     const actions = dialog.querySelector('.onboarding-actions'); actions.replaceChildren()
     if (step) actions.appendChild(button('Back', 'onboarding-secondary', () => { step--; render() }))
     if (step < 4) { const skip = button('Skip', 'onboarding-skip', finish); skip.setAttribute('aria-label', 'Skip and keep my choices'); actions.appendChild(skip) }
+    if (step === 4) actions.appendChild(button('Done', 'onboarding-secondary', finish))
     actions.appendChild(button(step === 4 ? 'Show me around' : 'Next', 'onboarding-primary', () => { if (step === 4) startTour(); else { step++; render() } }))
     const restore = focusKey && [...dialog.querySelectorAll('button:not(:disabled)[data-focus-key],select[data-focus-key],a[href][data-focus-key]')].find(el => el.dataset.focusKey === focusKey)
     fitDialog()
     body.scrollTop = 0
     if (restore) restore.focus()
-    else if (stepChanged || focusKey) dialog.querySelector('.onboarding-dialog button:not(:disabled),.onboarding-dialog select,.onboarding-dialog a[href]')?.focus()
+    else if (stepChanged || focusKey) (dialog.querySelector('.onboarding-primary') ?? dialog.querySelector('.onboarding-dialog button:not(:disabled),.onboarding-dialog select,.onboarding-dialog a[href]'))?.focus()
   }
   function startTour () {
     if (!dialog || tourOverlay) return

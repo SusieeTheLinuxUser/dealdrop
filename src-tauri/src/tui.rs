@@ -116,7 +116,8 @@ impl Data {
             }
         }
         let items = self.free_feeds.iter().flatten().cloned().collect();
-        self.free = crate::dedupe_free(items).iter().map(free_row).collect();
+        let today = (crate::now_ms() / 86_400_000) as i64;
+        self.free = crate::dedupe_free(sources::open_on(items, today)).iter().map(free_row).collect();
     }
 
     async fn refresh(&mut self) {

@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ver=$(python3 -c 'import json;print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+[[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tauri.conf.json version is not X.Y.Z: $ver" >&2; exit 1; }
 tag="v$ver"
 id=com.dealdrop.desktop
 flathub=https://dl.flathub.org/repo/flathub.flatpakrepo
