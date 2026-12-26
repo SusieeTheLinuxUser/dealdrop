@@ -1830,6 +1830,19 @@ fn load_db(path: &std::path::Path) -> Result<Db, String> {
     Ok(Db::default())
 }
 
+fn main_window(app: &tauri::App, label: impl Into<String>, url: WebviewUrl) -> WebviewWindowBuilder<'_, tauri::Wry, tauri::App> {
+    let window = WebviewWindowBuilder::new(app, label, url)
+        .title("DealDrop")
+        .inner_size(980.0, 660.0)
+        .min_inner_size(570.0, 420.0)
+        .decorations(false)
+        .transparent(true); // the page paints the background so the window corners can be rounded
+    // On Windows an undecorated shadow adds native borders around our CSS corners.
+    #[cfg(windows)]
+    let window = window.shadow(false);
+    window
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--tui") {
         if let Err(error) = tui::run() {
@@ -1855,12 +1868,7 @@ fn main() {
 
             // The main webview may only ever show the bundled UI. Anything else (a stray link,
             // a redirect) is blocked; real links go through `open_url` to the default browser.
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("DealDrop")
-                .inner_size(980.0, 660.0)
-                .min_inner_size(570.0, 420.0)
-                .decorations(false)
-                .transparent(true) // the page paints the background so the window corners can be rounded
+            main_window(app, "main", WebviewUrl::App("index.html".into()))
                 .visible(!std::env::args().any(|a| a == autostart::HIDDEN)) // login autostart: tray only
                 // `cargo tauri dev` serves the UI from http://127.0.0.1:1430; release builds never do.
                 .on_navigation(|u| matches!(u.scheme(), "tauri" | "about") || u.host_str() == Some("tauri.localhost")
@@ -1943,6 +1951,26 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running DealDrop");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a Windows desktop and WebView2"]
+fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
+    // No DealDrop setup, plugins, tray, accounts or store requests.
+    let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
+    let data = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
+    let hidden = |label| main_window(&app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+        .visible(false).data_directory(data.clone());
+    let control = hidden("control").shadow(true).build()?;
+    let main = hidden("main").build()?;
+    for window in [&control, &main] {
+        assert!(!window.is_visible()? && !window.is_decorated()?);
+        eprintln!("{}: inner {:?}, outer {:?}", window.label(), window.inner_size()?, window.outer_size()?);
+    }
+    assert_ne!(control.inner_size()?, control.outer_size()?, "shadow control had no native insets");
+    assert_eq!(main.inner_size()?, main.outer_size()?);
+    Ok(())
 }
 
 #[cfg(test)]
