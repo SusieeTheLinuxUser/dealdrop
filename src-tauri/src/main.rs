@@ -1966,22 +1966,39 @@ fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
                 for window in app.webview_windows().values() {
                     let _ = window.destroy();
                 }
-                #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
-                app.run_iteration(|_, _| {});
+                // Give WebView2 a few turns to start shutting down. Never busy-loop.
+                for _ in 0..10 {
+                    #[allow(deprecated)]
+                    app.run_iteration(|_, _| {});
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            // WebView2 keeps the profile files open while the runtime is alive.
+            // Browser processes can outlive the Tauri runtime and keep the profile locked.
             drop(self.app.take());
-            for _ in 0..20 {
+            wait_for_webview2_profile(&self.profile);
+            for _ in 0..25 {
                 match std::fs::remove_dir_all(&self.profile) {
                     Ok(()) => return,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
             if let Err(e) = std::fs::remove_dir_all(&self.profile) {
-                eprintln!("Couldn't remove test profile {}: {e}", self.profile.display());
+                let message = format!("Couldn't remove test profile {}: {e}", self.profile.display());
+                if std::thread::panicking() { eprintln!("{message}"); } else { panic!("{message}"); }
             }
         }
+    }
+    fn wait_for_webview2_profile(profile: &std::path::Path) {
+        let Some(marker) = profile.file_name().and_then(|n| n.to_str()) else { return };
+        // One PowerShell wait: CommandLine is the only cheap way to see which WebView2
+        // process still has this temporary folder open.
+        let script = format!(
+            "$deadline = (Get-Date).AddSeconds(15); do {{ $busy = @(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}') }}).Count; if ($busy -eq 0) {{ exit 0 }}; Start-Sleep -Milliseconds 250 }} while ((Get-Date) -lt $deadline); exit 1"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status();
     }
     // No DealDrop setup, plugins, tray, accounts or store requests.
     let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
