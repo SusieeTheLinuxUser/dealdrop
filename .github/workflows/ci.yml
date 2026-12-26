@@ -5,6 +5,7 @@ on:
   push:
     branches: [dev, main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,7 +28,7 @@ jobs:
         working-directory: src-tauri
       - run: node tools/preview/selfcheck.mjs
 
-  # Windows/macOS code sits behind cfg and can't be compiled on Linux; check it compiles there.
+  # Windows/macOS code sits behind cfg and can't be exercised on Linux.
   check:
     strategy:
       fail-fast: false
@@ -42,4 +43,9 @@ jobs:
         with:
           workspaces: src-tauri
       - run: cargo test --locked
+        working-directory: src-tauri
+      - name: Windows desktop probes
+        if: runner.os == 'Windows' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '[windows-smoke]'))
+        timeout-minutes: 2
+        run: cargo test --locked windows_smoke -- --ignored --nocapture --test-threads=1
         working-directory: src-tauri
