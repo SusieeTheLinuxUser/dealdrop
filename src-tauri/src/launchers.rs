@@ -38,12 +38,12 @@ fn has_scheme(scheme: &str) -> bool {
         .output().map(|o| !o.stdout.iter().all(u8::is_ascii_whitespace)).unwrap_or(false)
 }
 
-/// Windows registers every URL handler under HKEY_CLASSES_ROOT\<scheme>.
+/// A class description (/ve) alone doesn't register a URL handler.
 #[cfg(target_os = "windows")]
 fn has_scheme(scheme: &str) -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
-        .args(["query", &format!("HKCR\\{scheme}"), "/ve"])
+        .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console flash
         .output().map(|o| o.status.success()).unwrap_or(false)
 }
@@ -51,14 +51,22 @@ fn has_scheme(scheme: &str) -> bool {
 /// macOS has no scheme lookup without extra frameworks; check for the app bundle instead.
 #[cfg(target_os = "macos")]
 fn has_scheme(scheme: &str) -> bool {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    mac_bundle(scheme, std::path::Path::new("/Applications"), home.as_deref())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_bundle(scheme: &str, applications: &std::path::Path, home: Option<&std::path::Path>) -> bool {
     let app = match scheme {
         "steam" => "Steam.app",
         "com.epicgames.launcher" => "Epic Games Launcher.app",
         "goggalaxy" => "GOG Galaxy.app",
         _ => return false,
     };
-    let home = std::env::var("HOME").unwrap_or_default();
-    [format!("/Applications/{app}"), format!("{home}/Applications/{app}")].iter().any(|p| std::path::Path::new(p).exists())
+    // An interrupted install or removal can leave just the .app directory.
+    let info = std::path::Path::new(app).join("Contents/Info.plist");
+    applications.join(&info).is_file()
+        || home.is_some_and(|h| h.join("Applications").join(info).is_file())
 }
 
 #[derive(Serialize)]
@@ -144,6 +152,49 @@ pub fn link(store: &str, key: &str, url: &Url, id: Option<&str>) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses a temporary registry class on the Windows runner"]
+    fn windows_smoke_url_protocol_vs_class_description() {
+        // Use a unique per-user class, never an actual store scheme.
+        let scheme = format!("dealdrop-test-{}-{}", std::process::id(), crate::now_ms());
+        let key = format!(r"HKCU\Software\Classes\{scheme}");
+        let reg = |args: &[&str]| std::process::Command::new("reg").args(args).output().unwrap().status.success();
+        assert!(!reg(&["query", &key]));
+        assert!(!has_scheme(&scheme));
+        assert!(reg(&["add", &key, "/ve", "/d", "Example class", "/f"]));
+        let description = reg(&["query", &format!(r"HKCR\{scheme}"), "/ve"]);
+        let class_only = has_scheme(&scheme);
+        let added = reg(&["add", &key, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"]);
+        let protocol = has_scheme(&scheme);
+        assert!(reg(&["delete", &key, "/f"]));
+        assert!(description && !class_only);
+        assert!(added && protocol);
+        assert!(!has_scheme(&scheme));
+    }
+
+    #[test]
+    fn mac_launchers_need_a_bundle_in_either_applications_folder() {
+        let root = std::env::temp_dir().join(format!("dealdrop-bundles-{}-{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir(&root).unwrap();
+        let system = root.join("Applications");
+        let home = root.join("User Name");
+        for (store, name) in [("steam", "Steam.app"), ("epic", "Epic Games Launcher.app"), ("gog", "GOG Galaxy.app")] {
+            let scheme = options(store)[0].scheme;
+            for dir in [&system, &home.join("Applications")] {
+                let bundle = dir.join(name);
+                assert!(!mac_bundle(scheme, &system, Some(&home)));
+                std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+                assert!(!mac_bundle(scheme, &system, Some(&home)), "incomplete {name}");
+                std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+                assert!(mac_bundle(scheme, &system, Some(&home)), "{bundle:?}");
+                assert_eq!(mac_bundle(scheme, &system, None), dir == &system);
+                std::fs::remove_dir_all(bundle).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn resolve_preferences_use_option_order_without_checking_the_os() {
