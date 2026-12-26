@@ -1957,11 +1957,35 @@ fn main() {
 #[test]
 #[ignore = "needs a Windows desktop and WebView2"]
 fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
+    // Close both windows even on assertion failure. WebView2 can hold files
+    // briefly while its browser processes shut down.
+    struct TestApp { app: tauri::App, profile: PathBuf }
+    impl Drop for TestApp {
+        fn drop(&mut self) {
+            for window in self.app.webview_windows().values() {
+                let _ = window.destroy();
+            }
+            #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
+            self.app.run_iteration(|_, _| {});
+            for _ in 0..20 {
+                match std::fs::remove_dir_all(&self.profile) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+            if let Err(e) = std::fs::remove_dir_all(&self.profile) {
+                eprintln!("Couldn't remove test profile {}: {e}", self.profile.display());
+            }
+        }
+    }
     // No DealDrop setup, plugins, tray, accounts or store requests.
     let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
-    let data = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
-    let hidden = |label| main_window(&app, label, WebviewUrl::External("about:blank".parse().unwrap()))
-        .visible(false).data_directory(data.clone());
+    let path = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir(&path)?;
+    let test = TestApp { app, profile: path };
+    let hidden = |label| main_window(&test.app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+        .visible(false).data_directory(test.profile.clone());
     let control = hidden("control").shadow(true).build()?;
     let main = hidden("main").build()?;
     for window in [&control, &main] {
