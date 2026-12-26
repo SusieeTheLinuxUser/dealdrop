@@ -7,9 +7,9 @@ See [TESTING.md](../TESTING.md) for the manual steps and [tools/e2e](../tools/e2
 | Still to try by hand | What the tests cover (2026-12-26) |
 |---|---|
 | Install the unsigned MSI or DMG, use the tray and hover for counts | `tray_text_counts_unhidden_free_games_and_wishlist_sales` checks the labels and counts. |
-| Find and open installed Steam, Epic and GOG clients, then try browser fallback | Windows CI uses a temporary class under `HKCU\Software\Classes` and queries it through `HKCR`. The macOS probe checks all three bundle names under both Applications folders in a temporary tree. |
-| Sign out and back in with startup enabled, then disabled | Windows CI writes and removes a quoted command under a temporary key outside `Run`. On macOS, `plutil` reads the generated LaunchAgent arguments without installing it. |
-| Windows white edge, rounded corners, ghost title bar and first-show flash | [Hidden WebView2 windows](https://github.com/SusieeTheLinuxUser/dealdrop/actions/runs/51977753913/job/160706927239) measured the native frame. With the shadow off the client fills the window. No visible pixels were checked. |
+| Find and open installed Steam, Epic and GOG clients, then try browser fallback | Windows CI uses a temporary class under `HKCU\Software\Classes` and queries it through `HKCR`. On 2026-12-26 the macOS runner passed `mac_launchers_need_a_bundle_in_either_applications_folder` for all three bundle names under both Applications folders in a temporary tree. |
+| Sign out and back in with startup enabled, then disabled | Windows CI writes and removes a quoted command under a temporary key outside `Run`. On 2026-12-26 the macOS runner passed `macos_reads_the_launch_agent_arguments`: `plutil` read the generated LaunchAgent arguments without installing it. |
+| Windows white edge, rounded corners, ghost title bar and first-show flash | [Hidden WebView2 windows](https://github.com/SusieeTheLinuxUser/dealdrop/actions/runs/51979076175/job/160717351516) measured the native frame. With the shadow off the client fills the window. No visible pixels were checked. |
 | Windows Start Menu toast, Copy error from `tauri.localhost`, and who can read the installed profile's `config.json` | Check these in the installed app under a normal user account. |
 
 The [CI workflow](../.github/workflows/ci.yml) runs the Windows desktop tests on manual runs or when a PR body contains `[windows-smoke]`. The macOS checks run with the unit tests.

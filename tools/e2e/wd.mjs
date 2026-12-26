@@ -52,11 +52,20 @@ export async function launch (args = appArgs) {
 }
 
 // Visibility tests need one known row even when CheapShark is rate-limited.
+// Startup delivers a snapshot twice (`data-update` and the `fetchData` reply), so keep the
+// fixture if a later `applyData` replaces `state.deals`.
 export async function showTestDeal (app) {
   await app.waitFor('return typeof state === "object" && state.dataLoaded', 60000)
   await app.exec(`
-    state.deals = [{ id: 'e2e-deal', title: 'Test deal', shop: 'Steam', cut: 50, regular: 10, price: 5 }]
+    const deal = { id: 'e2e-deal', title: 'Test deal', shop: 'Steam', cut: 50, regular: 10, price: 5 }
+    const keepDeal = () => { state.deals = [deal] }
+    keepDeal()
     state.seen.deals = ['e2e-sentinel']
+    if (!window.__e2eKeepDeal) {
+      window.__e2eKeepDeal = true
+      const origApply = applyData
+      applyData = data => { origApply(data); keepDeal() }
+    }
     navigate('deals')
   `)
 }
