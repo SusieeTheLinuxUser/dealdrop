@@ -25,12 +25,13 @@ cd src-tauri
 cargo check                                          # fast compile check
 cargo test                                           # unit tests
 node ../tools/preview/selfcheck.mjs                  # tests of the UI helpers
-cargo test -- --ignored --nocapture --test-threads=1 # live API tests (needs network)
+cargo test sources::live -- --ignored --nocapture --test-threads=1 # live API tests (needs network)
 cargo tauri dev                                      # run the app (needs `cargo install tauri-cli`)
 NO_UPLOAD=1 ../scripts/release-linux.sh              # build the Flatpak, publish nothing
 ```
 
 CI runs `cargo test --locked` on Linux, Windows and macOS, and `selfcheck.mjs` on Linux. It runs on every PR and every push to `dev` or `main`.
+Run CI manually or put `[windows-smoke]` in the PR body before a push to also test temporary registry entries and hidden WebView2 windows. Never point those tests at a store scheme or the real login key.
 
 ## Branches
 

@@ -51,6 +51,16 @@ export async function launch (args = appArgs) {
   }
 }
 
+// Visibility tests need one known row even when CheapShark is rate-limited.
+export async function showTestDeal (app) {
+  await app.waitFor('return typeof state === "object" && state.dataLoaded', 60000)
+  await app.exec(`
+    state.deals = [{ id: 'e2e-deal', title: 'Test deal', shop: 'Steam', cut: 50, regular: 10, price: 5 }]
+    state.seen.deals = ['e2e-sentinel']
+    navigate('deals')
+  `)
+}
+
 let failed = 0
 export function check (name, ok, observed) {
   if (!ok) failed++

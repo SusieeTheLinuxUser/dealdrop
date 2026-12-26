@@ -42,10 +42,12 @@ fn has_scheme(scheme: &str) -> bool {
 #[cfg(target_os = "windows")]
 fn has_scheme(scheme: &str) -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
+    let query = |args: &[&str]| std::process::Command::new("reg")
+        .arg("query").args(args)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console flash
-        .output().map(|o| o.status.success()).unwrap_or(false)
+        .output().is_ok_and(|o| o.status.success());
+    let key = format!(r"HKCR\{scheme}");
+    query(&[&key, "/v", "URL Protocol"]) && query(&[&format!(r"{key}\shell\open\command"), "/ve"])
 }
 
 /// macOS has no scheme lookup without extra frameworks; check for the app bundle instead.
@@ -167,10 +169,16 @@ mod tests {
         let description = reg(&["query", &format!(r"HKCR\{scheme}"), "/ve"]);
         let class_only = has_scheme(&scheme);
         let added = reg(&["add", &key, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"]);
+        let missing_command = has_scheme(&scheme);
+        let command = reg(&["add", &format!(r"{key}\shell\open\command"), "/ve", "/d", "example.exe %1", "/f"]);
         let protocol = has_scheme(&scheme);
+        let removed = reg(&["delete", &key, "/v", "URL Protocol", "/f"]);
+        let command_only = has_scheme(&scheme);
         assert!(reg(&["delete", &key, "/f"]));
         assert!(description && !class_only);
-        assert!(added && protocol);
+        assert!(added && !missing_command);
+        assert!(command && protocol);
+        assert!(removed && !command_only);
         assert!(!has_scheme(&scheme));
     }
 

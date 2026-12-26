@@ -229,24 +229,50 @@ fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn get() -> bool { reg(&["query", RUN, "/v", "DealDrop"]).map(|o| o.status.success()).unwrap_or(false) }
+pub fn get() -> bool { has_run_value(RUN) }
+
+#[cfg(target_os = "windows")]
+fn has_run_value(key: &str) -> bool { reg(&["query", key, "/v", "DealDrop"]).is_ok_and(|o| o.status.success()) }
 
 #[cfg(target_os = "windows")]
 pub fn set(on: bool) -> Result<(), String> {
-    let out = if on {
-        let cmd = format!("\"{}\" {HIDDEN}", exe()?);
-        reg(&["add", RUN, "/v", "DealDrop", "/t", "REG_SZ", "/d", &cmd, "/f"])
+    let path = if on { Some(exe()?) } else { None };
+    set_run_value(RUN, path.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn set_run_value(key: &str, path: Option<&str>) -> Result<(), String> {
+    let out = if let Some(path) = path {
+        let cmd = format!("\"{path}\" {HIDDEN}");
+        reg(&["add", key, "/v", "DealDrop", "/t", "REG_SZ", "/d", &cmd, "/f"])
     } else {
-        reg(&["delete", RUN, "/v", "DealDrop", "/f"])
+        reg(&["delete", key, "/v", "DealDrop", "/f"])
     }
     .map_err(|e| format!("Couldn't run reg: {e}"))?;
     // `reg delete` fails when the value is already gone; only the end state matters.
-    if get() == on { Ok(()) } else { Err(format!("reg failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+    if has_run_value(key) == path.is_some() { Ok(()) } else { Err(format!("reg failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses a temporary registry key on the Windows runner"]
+    fn windows_smoke_login_command_round_trip() {
+        // Never write to Run, even on CI.
+        let key = format!(r"HKCU\Software\DealDropTest-{}-{}", std::process::id(), crate::now_ms());
+        assert!(!reg(&["query", &key]).unwrap().status.success());
+        let enabled = set_run_value(&key, Some(r"C:\Program Files\DealDrop\dealdrop.exe"));
+        let saved = reg(&["query", &key, "/v", "DealDrop"]).unwrap();
+        let disabled = set_run_value(&key, None);
+        assert!(reg(&["delete", &key, "/f"]).unwrap().status.success());
+        enabled.unwrap();
+        let text = String::from_utf8_lossy(&saved.stdout);
+        assert!(text.trim_end().ends_with(r#""C:\Program Files\DealDrop\dealdrop.exe" --hidden"#), "{text}");
+        disabled.unwrap();
+    }
 
     fn quoted(path: &str) -> String { format!("Exec={} {HIDDEN}", exec_arg(path)) }
 
