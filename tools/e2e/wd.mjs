@@ -58,13 +58,12 @@ export async function showTestDeal (app) {
   await app.waitFor('return typeof state === "object" && state.dataLoaded', 60000)
   await app.exec(`
     const deal = { id: 'e2e-deal', title: 'Test deal', shop: 'Steam', cut: 50, regular: 10, price: 5 }
-    const keepDeal = () => { state.deals = [deal] }
-    keepDeal()
+    state.deals = [deal]
     state.seen.deals = ['e2e-sentinel']
     if (!window.__e2eKeepDeal) {
       window.__e2eKeepDeal = true
       const origApply = applyData
-      applyData = data => { origApply(data); keepDeal() }
+      applyData = data => origApply({ ...(data || {}), deals: [deal] })
     }
     navigate('deals')
   `)
