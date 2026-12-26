@@ -1959,32 +1959,52 @@ fn main() {
 fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
     // Close both windows even on assertion failure. WebView2 can hold files
     // briefly while its browser processes shut down.
-    struct TestApp { app: tauri::App, profile: PathBuf }
+    struct TestApp { app: Option<tauri::App>, profile: PathBuf }
     impl Drop for TestApp {
         fn drop(&mut self) {
-            for window in self.app.webview_windows().values() {
-                let _ = window.destroy();
+            if let Some(app) = self.app.as_mut() {
+                for window in app.webview_windows().values() {
+                    let _ = window.destroy();
+                }
+                // Give WebView2 a few turns to start shutting down. Never busy-loop.
+                for _ in 0..10 {
+                    #[allow(deprecated)]
+                    app.run_iteration(|_, _| {});
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
-            self.app.run_iteration(|_, _| {});
-            for _ in 0..20 {
+            // Browser processes can outlive the Tauri runtime and keep the profile locked.
+            drop(self.app.take());
+            wait_for_webview2_profile(&self.profile);
+            for _ in 0..25 {
                 match std::fs::remove_dir_all(&self.profile) {
                     Ok(()) => return,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
             if let Err(e) = std::fs::remove_dir_all(&self.profile) {
-                eprintln!("Couldn't remove test profile {}: {e}", self.profile.display());
+                let message = format!("Couldn't remove test profile {}: {e}", self.profile.display());
+                if std::thread::panicking() { eprintln!("{message}"); } else { panic!("{message}"); }
             }
         }
+    }
+    fn wait_for_webview2_profile(profile: &std::path::Path) {
+        let Some(marker) = profile.file_name().and_then(|n| n.to_str()) else { return };
+        // Pass the folder name in the environment so this PowerShell process does not
+        // match its own command line and wait out the whole 15 s.
+        let script = "$marker = $env:DEALDROP_WEBVIEW_PROFILE; $deadline = (Get-Date).AddSeconds(15); do { $busy = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($marker) }).Count; if ($busy -eq 0) { exit 0 }; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $deadline); exit 1";
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("DEALDROP_WEBVIEW_PROFILE", marker)
+            .status();
     }
     // No DealDrop setup, plugins, tray, accounts or store requests.
     let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
     let path = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir(&path)?;
-    let test = TestApp { app, profile: path };
-    let hidden = |label| main_window(&test.app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+    let test = TestApp { app: Some(app), profile: path };
+    let hidden = |label| main_window(test.app.as_ref().expect("test app"), label, WebviewUrl::External("about:blank".parse().unwrap()))
         .visible(false).data_directory(test.profile.clone());
     let control = hidden("control").shadow(true).build()?;
     let main = hidden("main").build()?;
