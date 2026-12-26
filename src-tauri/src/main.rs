@@ -1959,14 +1959,18 @@ fn main() {
 fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
     // Close both windows even on assertion failure. WebView2 can hold files
     // briefly while its browser processes shut down.
-    struct TestApp { app: tauri::App, profile: PathBuf }
+    struct TestApp { app: Option<tauri::App>, profile: PathBuf }
     impl Drop for TestApp {
         fn drop(&mut self) {
-            for window in self.app.webview_windows().values() {
-                let _ = window.destroy();
+            if let Some(app) = self.app.as_mut() {
+                for window in app.webview_windows().values() {
+                    let _ = window.destroy();
+                }
+                #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
+                app.run_iteration(|_, _| {});
             }
-            #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
-            self.app.run_iteration(|_, _| {});
+            // WebView2 keeps the profile files open while the runtime is alive.
+            drop(self.app.take());
             for _ in 0..20 {
                 match std::fs::remove_dir_all(&self.profile) {
                     Ok(()) => return,
@@ -1983,8 +1987,8 @@ fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
     let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
     let path = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir(&path)?;
-    let test = TestApp { app, profile: path };
-    let hidden = |label| main_window(&test.app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+    let test = TestApp { app: Some(app), profile: path };
+    let hidden = |label| main_window(test.app.as_ref().expect("test app"), label, WebviewUrl::External("about:blank".parse().unwrap()))
         .visible(false).data_directory(test.profile.clone());
     let control = hidden("control").shadow(true).build()?;
     let main = hidden("main").build()?;
