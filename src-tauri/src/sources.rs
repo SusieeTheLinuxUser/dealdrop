@@ -383,10 +383,9 @@ fn parse_steam_items(v: &Value) -> HashMap<String, SteamItem> {
                 None => "USD".into(),
             };
             Price { discount, fin, initial, formatted, currency: Some(currency) }
-            // A $0 final price with no discount is a garbled row, not a free game (free-to-play
-            // apps have no purchase option at all, real giveaways carry 100%): no price, so it
-            // neither shows "Free" nor fires a price target at $0.
-        }).filter(|p| !(p.fin == 0.0 && p.discount == 0));
+            // A $0 final price is only a real giveaway at 100% off. Any other $0 row is garbled:
+            // no price, so it neither shows "Free" nor fires a price target at $0.
+        }).filter(|p| p.fin > 0.0 || p.discount == 100);
         let a = &it["assets"];
         let image = a["asset_url_format"].as_str()
             .zip(a["header"].as_str().or(a["small_capsule"].as_str()))
@@ -469,13 +468,18 @@ fn read_steam_sale(body: &str) -> Option<(bool, Option<LiveSale>)> {
 pub fn sale_from_featured(fdc: &Value) -> (bool, Option<LiveSale>) { steam_sale_from(fdc) }
 
 pub async fn steam_free_featured() -> R<Vec<Free>> {
-    Ok(parse_steam_featured(&get_json("https://store.steampowered.com/api/featured/?cc=us&l=en").await?))
+    parse_steam_featured(&get_json("https://store.steampowered.com/api/featured/?cc=us&l=en").await?)
 }
 
-fn parse_steam_featured(v: &Value) -> Vec<Free> {
-    let items = v["large_capsules"].as_array().into_iter().flatten()
-        .chain(v["featured_win"].as_array().into_iter().flatten());
-    items
+fn parse_steam_featured(v: &Value) -> R<Vec<Free>> {
+    if !v.is_object() { return Err("Steam featured reply is not an object".into()); }
+    let capsules = v["large_capsules"].as_array();
+    let featured = v["featured_win"].as_array();
+    if capsules.is_none() && featured.is_none() {
+        return Err("Steam featured reply has no item lists".into());
+    }
+    let items = capsules.into_iter().flatten().chain(featured.into_iter().flatten());
+    Ok(items
         // Prices as numbers or numeric strings: `== 0` on the raw Value would miss "0".
         .filter(|i| num(&i["final_price"]) == Some(0.0) && num(&i["original_price"]).is_some_and(|p| p > 0.0))
         .filter_map(|i| {
@@ -491,7 +495,7 @@ fn parse_steam_featured(v: &Value) -> Vec<Free> {
                 ..Default::default()
             })
         })
-        .collect()
+        .collect())
 }
 
 pub async fn steam_free_weekends() -> R<Vec<Free>> {
@@ -611,7 +615,12 @@ fn parse_steam_free_to_keep(body: &str) -> R<Vec<Free>> {
         let chunk = &html[*at..end];
         let (Some(t), Some(d), Some(p)) = (title.captures(chunk), disc.captures(chunk), fin.captures(chunk)) else { continue };
         // 100% off a listed original price: drops permanent free-to-play, which has no such pair.
-        if &d[1] != "100" || &p[1] != "0" || orig.captures(chunk).is_none() { continue; }
+        // The original must be a real price: "$0.00" or "Free" is not a giveaway.
+        let original = orig.captures(chunk).and_then(|o| {
+            o[1].trim().trim_start_matches('$').replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+        });
+        if &d[1] != "100" || &p[1] != "0" || original.is_none() { continue; }
+        if unescape(t[1].trim()).is_empty() { continue; }
         out.push(Free {
             id: format!("steam-ftk-{id}"),
             title: unescape(t[1].trim()),
@@ -679,7 +688,7 @@ fn parse_steam_sales(body: &str) -> R<Vec<Deal>> {
             .unwrap_or(if cut >= 100 { 0.0 } else { price / (1.0 - cut as f64 / 100.0) }); // 100% off: no base to divide
         // A stale original below the final price (or a 100% row with a non-zero final) would
         // invert the display ("Was $0.50, now $5.00, -50%"); parse_steam_items guards the same.
-        if regular < price || (cut == 100 && price > 0.005) { continue; }
+        if regular < price || (cut == 100 && price > 0.005) || (cut < 100 && price <= 0.0) { continue; }
         out.push(Deal {
             id: format!("steam-{id}"),
             title,
@@ -812,8 +821,9 @@ fn free_window(o: &Value, now_ms: u64) -> bool {
 
 fn parse_epic_free_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array();
-    let current: Vec<_> = elements.into_iter().flatten()
+    let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array()
+        .ok_or("Epic free-games reply has no elements list")?;
+    let current: Vec<_> = elements.iter()
         .filter_map(|g| {
             // An element can carry several current windows (a plain discount next to the giveaway):
             // any window at 0% makes it free now, like the upcoming parser below.
@@ -844,7 +854,9 @@ fn parse_epic_free_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
 /// Upcoming offers at 0% (free next); one that is only discounted or already ended is skipped.
 fn parse_epic_upcoming_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    Ok(v["data"]["Catalog"]["searchStore"]["elements"].as_array().into_iter().flatten()
+    let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array()
+        .ok_or("Epic upcoming reply has no elements list")?;
+    Ok(elements.iter()
         .filter_map(|g| {
             let offer = g["promotions"]["upcomingPromotionalOffers"].as_array()?.iter()
                 .flat_map(|o| o["promotionalOffers"].as_array().into_iter().flatten())
@@ -855,6 +867,7 @@ fn parse_epic_upcoming_at(body: &str, now_ms: u64) -> R<Vec<Free>> {
                 source: "epic".into(),
                 url: epic_url(g),
                 starts: s(&offer["startDate"]),
+                end_date: s(&offer["endDate"]),
                 image: epic_thumb(g),
                 kind: "upcoming".into(),
                 ..Default::default()
@@ -926,7 +939,8 @@ fn u64_of(v: &Value) -> Option<u64> {
 
 fn parse_gamerpower(body: &str, prefix: &str, kind: &str) -> R<Vec<Free>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    Ok(v.as_array().into_iter().flatten()
+    let rows = v.as_array().ok_or("GamerPower reply is not a list")?;
+    Ok(rows.iter()
         .filter(|g| g["status"].as_str().is_none_or(|st| st.eq_ignore_ascii_case("active")))
         .filter_map(|g| {
             let plat = g["platforms"].as_str().unwrap_or("").to_lowercase();
@@ -982,9 +996,10 @@ fn parse_gog_product(v: &Value, title: &str) -> Option<String> {
 
 fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    let n_products = v["products"].as_array().map_or(0, |a| a.len());
+    let products = v["products"].as_array().ok_or("GOG sales reply has no products list")?;
+    let n_products = products.len();
     let mut foreign = 0usize;
-    let out: Vec<Deal> = v["products"].as_array().into_iter().flatten().filter_map(|p| {
+    let out: Vec<Deal> = products.iter().filter_map(|p| {
         // The request pins currencyCode=USD; a row that came back in another currency is skipped:
         // deal prices print as dollars, so a euro amount would show a wrong price.
         if s(&p["price"]["finalMoney"]["currency"]).is_some_and(|c| c != "USD") { foreign += 1; return None; }
@@ -1010,6 +1025,10 @@ fn parse_gog_sales(body: &str) -> R<Vec<Deal>> {
     // empty sales list — fail, so the poll keeps the last good list instead of blanking it.
     if n_products > 0 && out.is_empty() && foreign == n_products {
         return Err("GOG answered in a currency other than USD".into());
+    }
+    // Products came back but every row was skipped: a broken reply, not an empty sales list.
+    if n_products > 0 && out.is_empty() {
+        return Err("GOG sales reply had no usable rows".into());
     }
     Ok(out)
 }
@@ -1125,8 +1144,8 @@ pub async fn cheapshark_deals_with_stores() -> R<(Vec<Deal>, HashMap<String, Str
     let body = body?;
     if stores.is_empty() {
         // No store names ever fetched: the caller keeps the previous poll's hot deals
-        // instead of every shop showing as "store".
-        return Err("CheapShark store list unavailable".into());
+        // instead of every shop showing as "store". A 429 on the store list must keep its wait time.
+        return Err(cheapshark_blocked().unwrap_or_else(|| "CheapShark store list unavailable".into()));
     }
     let mut deals = parse_cheapshark_deals(&body, &stores)?;
     let game_by_deal = cheapshark_deals_by_game(&body);
@@ -1140,7 +1159,7 @@ pub async fn cheapshark_deals_with_stores() -> R<(Vec<Deal>, HashMap<String, Str
 /// gameID → all-time low, and dealID → storeID of each game's current deals; 25 ids per request,
 /// 4 requests at a time (the shared 429 cooldown caps any burst); failed batches are just missing.
 async fn cheapshark_games(ids: impl IntoIterator<Item = String>) -> (HashMap<String, f64>, HashMap<String, String>) {
-    let full = cheapshark_games_full(ids).await;
+    let (full, _) = cheapshark_games_full(ids).await;
     (full.iter().filter_map(|(id, g)| g.lowest.map(|l| (id.clone(), l))).collect(),
      full.into_iter().flat_map(|(_, g)| g.deal_store).collect())
 }
@@ -1156,14 +1175,22 @@ struct CsGame {
 
 /// gameID → parsed entry for a batched `games?ids=` lookup: 25 ids per request, 4 requests at a
 /// time; failed batches are just missing.
-async fn cheapshark_games_full(ids: impl IntoIterator<Item = String>) -> HashMap<String, CsGame> {
+async fn cheapshark_games_full(ids: impl IntoIterator<Item = String>) -> (HashMap<String, CsGame>, Option<String>) {
     use futures::StreamExt;
     let ids: Vec<String> = ids.into_iter().collect::<std::collections::HashSet<_>>().into_iter().collect();
     let urls: Vec<String> = ids.chunks(25).map(|chunk| format!("https://www.cheapshark.com/api/1.0/games?ids={}", chunk.join(","))).collect();
-    let bodies: Vec<Option<String>> = futures::stream::iter(urls)
-        .map(|url| async move { cheapshark_get(&url).await.ok() })
+    let bodies: Vec<R<String>> = futures::stream::iter(urls)
+        .map(|url| async move { cheapshark_get(&url).await })
         .buffer_unordered(4).collect().await;
-    bodies.iter().flatten().flat_map(|b| parse_cheapshark_games(b)).collect()
+    let mut err = None;
+    let mut games = HashMap::new();
+    for body in bodies {
+        match body {
+            Ok(b) => games.extend(parse_cheapshark_games(&b)),
+            Err(e) => { if err.is_none() { err = Some(e); } }
+        }
+    }
+    (games, err)
 }
 
 fn parse_cheapshark_games(body: &str) -> HashMap<String, CsGame> {
@@ -1208,7 +1235,8 @@ fn parse_cheapshark_lowest(body: &str) -> HashMap<String, f64> {
 
 fn parse_cheapshark_deals(body: &str, stores: &HashMap<String, String>) -> R<Vec<Deal>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    Ok(v.as_array().into_iter().flatten().filter_map(|d| {
+    let rows = v.as_array().ok_or("CheapShark deals reply is not a list")?;
+    Ok(rows.iter().filter_map(|d| {
         let id = s(&d["dealID"])?;
         let (price, regular) = (money(&d["salePrice"])?, money(&d["normalPrice"])?);
         if price > regular { return None; } // savings and prices disagree: a garbled row, not a deal
@@ -1323,12 +1351,13 @@ pub async fn attach_cheapest_in(
             None => {}
         }
     }
-    let games = cheapshark_games_full(resolved.iter().map(|(_, g)| g.clone())).await;
+    if items.is_empty() { return (None, vec![]); }
+    let (games, games_err) = cheapshark_games_full(resolved.iter().map(|(_, g)| g.clone())).await;
     let mut answered = assign_cheapest(items, &resolved, &games, &stores);
     answered.extend(no_game);
     answered.extend(excluded);
     let unanswered: Vec<usize> = (0..items.len()).filter(|&i| !answered.contains(&i)).collect();
-    (cheapshark_blocked(), unanswered)
+    (cheapshark_blocked().or(games_err), unanswered)
 }
 
 /// Set `cheapest` (only when strictly cheaper than the store's own price, and only with a store name
@@ -1367,7 +1396,9 @@ fn most_discounted(items: &[WishItem], keep: impl Fn(&WishItem) -> bool, cap: us
 pub async fn cheapest_for_steam_app(app_id: &str) -> R<Option<Value>> {
     let url = format!("https://www.cheapshark.com/api/1.0/deals?steamAppID={}&pageSize=15", urlenc(app_id));
     let (stores, deals) = futures::join!(cheapshark_stores_cached(), cheapshark_json(&url));
-    Ok(parse_cheapest_deal(&deals?, &stores))
+    let deals = deals?;
+    if !deals.is_array() { return Err("CheapShark deals reply is not a list".into()); }
+    Ok(parse_cheapest_deal(&deals, &stores))
 }
 
 /// Lowest non-free `salePrice` in a CheapShark `deals?` list, as the detail panel's JSON.
@@ -1375,15 +1406,18 @@ fn parse_cheapest_deal(deals: &Value, stores: &HashMap<String, String>) -> Optio
     let best = deals.as_array().into_iter().flatten()
         .filter(|d| f(&d["salePrice"]) > 0.0)
         .min_by(|a, b| f(&a["salePrice"]).total_cmp(&f(&b["salePrice"])));
-    best.map(|b| {
+    best.and_then(|b| {
         let deal_id = s(&b["dealID"]);
-        json!({
+        let price = money(&b["salePrice"])?;
+        let retail = money(&b["normalPrice"]).filter(|r| *r >= price)?;
+        let savings = if retail > 0.0 { ((1.0 - price / retail) * 100.0).round().clamp(0.0, 100.0) } else { 0.0 };
+        Some(json!({
             "store": stores.get(s(&b["storeID"]).unwrap_or_default().as_str()).cloned().unwrap_or_else(|| "store".into()),
-            "price": f(&b["salePrice"]),
-            "retailPrice": f(&b["normalPrice"]),
-            "savingsPercent": f(&b["savings"]).round(),
+            "price": price,
+            "retailPrice": retail,
+            "savingsPercent": savings,
             "url": deal_id.map(|d| format!("https://www.cheapshark.com/redirect?dealID={d}")),
-        })
+        }))
     })
 }
 
@@ -1678,8 +1712,8 @@ pub(crate) mod unit {
         assert_eq!(super::parse_steam_profile(page), None);
         assert!(!super::profile_is_private(page));
         // an empty list is not an error either
-        assert_eq!(super::parse_gog_sales("[]").unwrap().len(), 0);
-        assert_eq!(super::parse_epic_free("[]").unwrap().len(), 0);
+        assert!(super::parse_gog_sales("[]").is_err());
+        assert!(super::parse_epic_free("[]").is_err());
     }
 
     #[test]
@@ -1896,7 +1930,8 @@ pub(crate) mod unit {
         assert_eq!(v[0].regular, 10.0);
         assert!(v[0].app_id.is_none());
         assert!(super::parse_gog_sales("nope").is_err());
-        assert!(super::parse_gog_sales("{}").unwrap().is_empty());
+        assert!(super::parse_gog_sales("{}").is_err());
+        assert!(super::parse_gog_sales(r#"{"products":[]}"#).unwrap().is_empty());
     }
 
     #[test]
@@ -1932,7 +1967,8 @@ pub(crate) mod unit {
         assert_eq!(v[0].image.as_deref(), Some("https://cdn.example/thumb.jpg"));
         assert!(v[0].app_id.is_none());
         assert!(super::parse_epic_free("nope").is_err());
-        assert!(super::parse_epic_free("{}").unwrap().is_empty());
+        assert!(super::parse_epic_free("{}").is_err());
+        assert!(super::parse_epic_free(r#"{"data":{"Catalog":{"searchStore":{"elements":[]}}}}"#).unwrap().is_empty());
     }
 
     #[test]
@@ -2072,7 +2108,7 @@ pub(crate) mod unit {
             ],
             "featured_win": []
         });
-        let v = super::parse_steam_featured(&v);
+        let v = super::parse_steam_featured(&v).unwrap();
         assert_eq!(v.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-1"]);
     }
 
@@ -2214,7 +2250,8 @@ pub(crate) mod unit {
         assert_eq!(v[0].image.as_deref(), Some("https://www.gamerpower.com/thumb.jpg"));
         assert_eq!(v[0].kind, "free");
         assert!(super::parse_gamerpower("nope", "gp-", "free").is_err());
-        assert!(super::parse_gamerpower(r#"{"status":0}"#, "gp-", "free").unwrap().is_empty());
+        assert!(super::parse_gamerpower(r#"{"status":0}"#, "gp-", "free").is_err());
+        assert!(super::parse_gamerpower("[]", "gp-", "free").unwrap().is_empty());
         let loot = r#"[{"id":3818,"title":"Squad Weapon Skins - Recon Team Pack (Steam) Giveaway","type":"DLC","status":"Active","platforms":"PC, Steam","end_date":"N/A","open_giveaway_url":"https://www.gamerpower.com/open/squad"}]"#;
         let v = super::parse_gamerpower(loot, "gp-loot-", "loot").unwrap();
         assert_eq!((v[0].id.as_str(), v[0].title.as_str(), v[0].kind.as_str()), ("gp-loot-3818", "Squad Weapon Skins - Recon Team Pack", "loot"));
@@ -2264,7 +2301,8 @@ pub(crate) mod unit {
         assert_eq!(v[0].rating_text.as_deref(), Some("Overwhelmingly Positive"));
         assert_eq!((v[1].rating, v[1].rating_text.as_deref()), (None, None));
         assert!(super::parse_cheapshark_deals("nope", &stores).is_err());
-        assert!(super::parse_cheapshark_deals("{}", &stores).unwrap().is_empty());
+        assert!(super::parse_cheapshark_deals("{}", &stores).is_err());
+        assert!(super::parse_cheapshark_deals("[]", &stores).unwrap().is_empty());
         assert_eq!(super::cheapshark_deals_by_game(body).get("AbC").map(String::as_str), Some("10"));
         let history = r#"{"10":{"cheapestPriceEver":{"price":"4.25"}},"11":{"cheapestPriceEver":{"price":"2.50"}}}"#;
         assert_eq!(super::parse_cheapshark_lowest(history).get("10"), Some(&4.25));
@@ -2567,7 +2605,7 @@ pub(crate) mod unit {
                 {"name":"No Id","final_price":0,"original_price":499}
             ]
         });
-        let v = super::parse_steam_featured(&v);
+        let v = super::parse_steam_featured(&v).unwrap();
         assert_eq!(v.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["steam-1", "steam-4"]);
         assert_eq!(v[0].title, "Gift");
         assert_eq!(v[0].url, "https://store.steampowered.com/app/1");
@@ -2575,7 +2613,7 @@ pub(crate) mod unit {
         assert_eq!(v[0].app_id.as_deref(), Some("1"));
         assert_eq!((v[0].source.as_str(), v[0].kind.as_str()), ("steam", "free"));
         assert!(v[1].image.is_none());
-        assert!(super::parse_steam_featured(&json!({})).is_empty());
+        assert!(super::parse_steam_featured(&json!({})).is_err());
     }
 
     #[test]
@@ -3025,12 +3063,12 @@ pub(crate) mod unit {
         let stores = std::collections::HashMap::from([("1".to_string(), "Steam".to_string())]);
         let gog = json!({"products": [{"id":"1","title":"W3","storeLink":"https://www.gog.com/en/game/w3","coverHorizontal":"https://i/c.jpg","price":{"finalMoney":{"amount":"5.00"},"baseMoney":{"amount":"10.00"},"discount":"-50%"}}]});
         for m in mutations(&gog) {
-            sane_deals("gog", &super::parse_gog_sales(&m.to_string()).unwrap());
+            if let Ok(deals) = super::parse_gog_sales(&m.to_string()) { sane_deals("gog", &deals); }
             super::parse_gog_product(&m, "W3");
         }
         let cs = json!([{"dealID":"A","gameID":"10","title":"Hades","storeID":"1","salePrice":"5.00","normalPrice":"20.00","savings":"75.6","steamAppID":"1145360","thumb":"t","steamRatingText":"Good","steamRatingPercent":"98","steamRatingCount":"250"}]);
         for m in mutations(&cs) {
-            sane_deals("cheapshark", &super::parse_cheapshark_deals(&m.to_string(), &stores).unwrap());
+            if let Ok(deals) = super::parse_cheapshark_deals(&m.to_string(), &stores) { sane_deals("cheapshark", &deals); }
             super::cheapshark_deals_by_game(&m.to_string());
             super::parse_cheapest_deal(&m, &stores);
         }
@@ -3075,7 +3113,7 @@ pub(crate) mod unit {
             }
         }
         let featured = json!({"large_capsules": [{"id": 1, "name": "Gift", "final_price": 0, "original_price": 1999, "large_capsule_image": "i"}], "featured_win": []});
-        for m in mutations(&featured) { super::parse_steam_featured(&m); }
+        for m in mutations(&featured) { let _ = super::parse_steam_featured(&m); }
         let fdc = json!({"0": {"id": "cat_spotlight", "items": [{"name": "Free Weekend", "url": "https://store.steampowered.com/app/313120"}, {"name": "Autumn Sale", "url": "https://store.steampowered.com/sale/autumn2026"}]},
             "coming_soon": {"items": [{"id": 42, "discount_percent": 100}]}, "specials": {"items": [{"discount_percent": 60}]}});
         for m in mutations(&fdc) { super::steam_free_weekend_ids(&m); super::steam_sale_from(&m); }
@@ -3085,13 +3123,17 @@ pub(crate) mod unit {
                            "upcomingPromotionalOffers": [{"promotionalOffers": [{"startDate": "s", "discountSetting": {"discountPercentage": 0}}]}]},
             "keyImages": [{"type": "Thumbnail", "url": "u"}]}]}}}});
         for m in mutations(&epic) {
-            for g in super::parse_epic_free(&m.to_string()).unwrap().iter().chain(&super::parse_epic_upcoming(&m.to_string()).unwrap()) {
+            let free = super::parse_epic_free(&m.to_string()).unwrap_or_default();
+            let next = super::parse_epic_upcoming(&m.to_string()).unwrap_or_default();
+            for g in free.iter().chain(&next) {
                 assert!(!g.title.is_empty() && g.url.starts_with("https://store.epicgames.com/"), "{m}");
             }
         }
         let gp = json!([{"id": 1, "title": "Hades (Steam) Giveaway", "status": "Active", "platforms": "PC, Steam", "end_date": "2026-10-24 23:59:59", "steam_appid": 5, "open_giveaway_url": "u", "thumbnail": "t"}]);
         for m in mutations(&gp) {
-            for g in super::parse_gamerpower(&m.to_string(), "gp-", "free").unwrap() { assert!(!g.title.is_empty(), "{m}"); }
+            if let Ok(rows) = super::parse_gamerpower(&m.to_string(), "gp-", "free") {
+                for g in rows { assert!(!g.title.is_empty(), "{m}"); }
+            }
         }
     }
 
@@ -3217,5 +3259,23 @@ pub(crate) mod unit {
         let m = super::parse_steam_items(&v);
         let p = m["7"].price.as_ref().unwrap();
         assert_eq!((p.discount, p.fin, p.initial), (50, 5.0, 10.0)); // the bogus original is dropped, the cut derives it
+    }
+
+    #[test]
+    fn broken_replies_are_errors_not_empty_lists() {
+        use serde_json::json;
+        let zero_cut = json!({"response": {"store_items": [{"appid": 1, "name": "Odd",
+            "best_purchase_option": {"final_price_in_cents": "0", "original_price_in_cents": "999", "discount_pct": 50}}]}});
+        assert!(super::parse_steam_items(&zero_cut)["1"].price.is_none());
+        let html = r#"<a data-ds-appid="1"><span class="title">Odd</span><div data-discount="50" data-price-final="0"><div class="discount_original_price">$10.00</div></div></a>"#;
+        assert!(super::parse_steam_sales(&search_body(html)).unwrap().is_empty());
+        let ftk = r#"<a data-ds-appid="1"><span class="title">Odd</span><div data-price-final="0" data-discount="100"><div class="discount_original_price">$0.00</div></div></a>"#;
+        assert!(super::parse_steam_free_to_keep(&search_body(ftk)).unwrap().is_empty());
+        assert!(super::parse_gamerpower("{}", "gp-", "free").is_err());
+        assert!(super::parse_steam_featured(&json!({"status": 1})).is_err());
+        assert!(super::parse_cheapshark_deals("{}", &Default::default()).is_err());
+        assert!(super::parse_gog_sales(r#"{"products":[{"id":"1","title":"T","storeLink":"https://www.gog.com/en/game/t","price":{"finalMoney":{"amount":"nope"},"baseMoney":{"amount":"10.00"},"discount":"-50%"}}]}"#).is_err());
+        let garbled = json!([{"dealID":"x","storeID":"1","salePrice":"7.49","normalPrice":"nope","savings":"nope"}]);
+        assert!(super::parse_cheapest_deal(&garbled, &Default::default()).is_none());
     }
 }

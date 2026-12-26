@@ -229,7 +229,15 @@ fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn get() -> bool { has_run_value(RUN) }
+pub fn get() -> bool { has_run_value(RUN) && !startup_disabled() }
+
+#[cfg(target_os = "windows")]
+fn startup_disabled() -> bool {
+    // Task Manager writes StartupApproved\Run; a leading 03 means the user turned it off.
+    let Ok(out) = reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "/v", "DealDrop"]) else { return false };
+    if !out.status.success() { return false; }
+    String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("03 00 00 00")
+}
 
 #[cfg(target_os = "windows")]
 fn has_run_value(key: &str) -> bool { reg(&["query", key, "/v", "DealDrop"]).is_ok_and(|o| o.status.success()) }
