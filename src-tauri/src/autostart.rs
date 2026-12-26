@@ -337,6 +337,25 @@ mod tests {
         assert!(text.contains("<key>RunAtLoad</key>\n  <true/>"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reads_the_launch_agent_arguments() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        // Ask Apple's parser without installing a LaunchAgent.
+        let exe = "/Applications/Deal & Drop.app/Contents/MacOS/DealDrop";
+        let mut parser = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-", "--", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        parser.stdin.take().unwrap().write_all(launch_agent(exe).as_bytes()).unwrap();
+        let output = parser.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let plist: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plist["Label"], "com.dealdrop.desktop");
+        assert_eq!(plist["ProgramArguments"], serde_json::json!([exe, "--hidden"]));
+        assert_eq!(plist["RunAtLoad"], true);
+    }
+
     #[test]
     fn the_launch_agent_escapes_the_app_path() {
         let text = launch_agent("/Applications/Deal & <Drop>.app/Contents/MacOS/DealDrop");
