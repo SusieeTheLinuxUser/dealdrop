@@ -1991,13 +1991,12 @@ fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
     }
     fn wait_for_webview2_profile(profile: &std::path::Path) {
         let Some(marker) = profile.file_name().and_then(|n| n.to_str()) else { return };
-        // One PowerShell wait: CommandLine is the only cheap way to see which WebView2
-        // process still has this temporary folder open.
-        let script = format!(
-            "$deadline = (Get-Date).AddSeconds(15); do {{ $busy = @(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}') }}).Count; if ($busy -eq 0) {{ exit 0 }}; Start-Sleep -Milliseconds 250 }} while ((Get-Date) -lt $deadline); exit 1"
-        );
+        // Pass the folder name in the environment so this PowerShell process does not
+        // match its own command line and wait out the whole 15 s.
+        let script = "$marker = $env:DEALDROP_WEBVIEW_PROFILE; $deadline = (Get-Date).AddSeconds(15); do { $busy = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($marker) }).Count; if ($busy -eq 0) { exit 0 }; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $deadline); exit 1";
         let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("DEALDROP_WEBVIEW_PROFILE", marker)
             .status();
     }
     // No DealDrop setup, plugins, tray, accounts or store requests.
