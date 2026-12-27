@@ -55,6 +55,25 @@ fn installation_in(info: &str, home: Option<&str>) -> &'static str {
     if home.is_some_and(|h| !h.is_empty() && path.starts_with(h)) { "--user" } else { "--system" }
 }
 
+/// Ask the host which default installation owns this copy. Path guesses miss a user install on `/mnt`.
+#[cfg(target_os = "linux")]
+fn installation_flag(info: &str) -> String {
+    let path = info.lines().find_map(|l| l.strip_prefix("app-path=")).map(str::trim).unwrap_or("");
+    if !path.is_empty() {
+        for flag in ["--user", "--system"] {
+            let out = std::process::Command::new("timeout")
+                .args(["-k", "1", "5", "flatpak-spawn", "--host", "flatpak", "info", flag, "--show-location", APP_ID])
+                .output().ok().filter(|o| o.status.success());
+            let Some(out) = out else { continue };
+            let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !loc.is_empty() && (path == loc || path.starts_with(&format!("{loc}/"))) {
+                return flag.into();
+            }
+        }
+    }
+    installation(info).into()
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn instance_id(info: &str) -> Option<&str> {
     info.lines().find_map(|l| l.strip_prefix("instance-id=")).map(str::trim).filter(|id| !id.is_empty())
@@ -107,7 +126,7 @@ fn is_repo_origin(origin: Option<&str>) -> bool { origin.is_some_and(|o| o.trim(
 #[cfg(target_os = "linux")]
 pub fn from_repo() -> bool {
     let Some(info) = info() else { return false };
-    let out = origin_command(installation(&info)).output().ok().filter(|o| o.status.success());
+    let out = origin_command(&installation_flag(&info)).output().ok().filter(|o| o.status.success());
     is_repo_origin(out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).as_deref())
 }
 
@@ -125,7 +144,7 @@ pub fn install(bundle: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&file); // a half-written bundle
         format!("Couldn't save the update to {}: {e}", file.display())
     })?;
-    let out = install_command(installation(&info), &file).output()
+    let out = install_command(&installation_flag(&info), &file).output()
         .map_err(|e| format!("Couldn't start Flatpak: {e}"));
     let _ = std::fs::remove_file(&file);
     let out = out?;
@@ -177,6 +196,8 @@ mod tests {
         assert_eq!(installation_in(custom_user, Some("/home/me")), "--user");
         let custom_system = "[Instance]\napp-path=/opt/flatpak/app/com.dealdrop.desktop/files\n";
         assert_eq!(installation_in(custom_system, Some("/home/me")), "--system");
+        let custom_mnt = "[Instance]\napp-path=/mnt/games/flatpak/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_mnt, Some("/home/me")), "--system"); // host lookup decides at runtime
         assert_eq!(instance_id(later), Some("late"));
         // Only a value that trims to empty is no id
         assert_eq!(instance_id("[Instance]\ninstance-id=   \n"), None);
