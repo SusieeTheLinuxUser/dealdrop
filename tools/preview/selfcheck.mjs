@@ -40,7 +40,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleMoment, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, dealsSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleMoment, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -125,6 +125,9 @@ assert.equal(JSON.stringify([...h.newIds(Object.values(salesNow).flat().map(d =>
 assert.equal(JSON.stringify(h.salesSeenIds(salesNow, new Set(['s1', 's2', 'g1', 'g2']), [])), '["s1","s2","g1","g2"]')
 // a Steam sale that arrived after the Steam tab was left (only GOG re-rendered) stays new
 assert.equal(JSON.stringify(h.salesSeenIds({ ...salesNow, steam: [...salesNow.steam, { id: 's9' }] }, new Set(['s1', 's2', 'g1', 'g2']), [])), '["s1","s2","g1","g2"]')
+const dealsNow = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }, { id: 'd', title: 'D' }]
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // search one, leave: others stay seen
+assert.equal(JSON.stringify([...h.newIds(dealsNow.map(d => d.id), h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd']))]), '[]')
 
 // Wishlist: only discounted games count, a new sale after full price is a new key, hidden titles never light the dot
 const wish = (id, discount, name = id) => ({ store: 'gog', id, name, priceInfo: discount == null ? null : { discount } })
