@@ -12,7 +12,7 @@
   ]
   const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b }
   // The store window can outlive this step or even the whole guide.
-  async function onboardingSignIn (key, b) {
+  async function onboardingSignIn (key, b, name) {
     if (!dialog) return
     if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = ''
     b.disabled = true; b.textContent = 'Opening…'
@@ -20,11 +20,25 @@
       api().setAccounts(await window.api.login(key))
       await api().loadData() // even after the tour closed: the new account's data must still load
       if (!dialog || step !== 3) return
-      render()
+      // Rebuilding the whole step would detach another store's pending sign-in button.
+      const row = dialog.querySelector(`[data-focus-key="account-${key}"]`)?.parentElement
+      if (row && api().state.accounts[key]) { renderAccount(row, key, name); fitDialog() }
     } catch {
       if (!dialog?.contains(b)) return
       if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
       b.disabled = false; b.textContent = 'Try again'
+    }
+  }
+  function renderAccount (row, key, name) {
+    const account = api().state.accounts[key], status = document.createElement('span')
+    status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
+    row.replaceChildren()
+    if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
+    row.appendChild(status)
+    if (!account) {
+      const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget, name))
+      signIn.dataset.focusKey = 'account-' + key
+      row.appendChild(signIn)
     }
   }
   function start () {
@@ -150,11 +164,7 @@
       p("Sign-in is optional and enables wishlist alerts. You sign in on the store's own page; DealDrop keeps the sign-in only on this computer.")
       ;[['steam','Steam'],['gog','GOG'],['epic','Epic Games']].forEach(([key,name]) => {
         const row = document.createElement('div'); row.className = 'onboarding-account'
-        const account = state.accounts[key], status = document.createElement('span')
-        status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
-        if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
-        row.appendChild(status)
-        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget)); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
+        renderAccount(row, key, name)
         body.appendChild(row)
         if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 1) {
           const pref = key === 'gog' ? 'launcherGog' : 'launcherEpic', label = document.createElement('label'); label.className = 'onboarding-pref'

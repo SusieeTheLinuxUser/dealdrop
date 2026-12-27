@@ -695,8 +695,12 @@ function makeCardActions (store, url, id, title, type) {
   const wrap     = document.createElement('div')
   wrap.className = 'card-actions'
   const open = cardLauncherOpen(store, url, id, title, type)
-  const ch = open ? launcherOf(open.key) : null
-  if (ch) {
+  const webBtn = document.createElement('button')
+  webBtn.type = 'button'; webBtn.className = 'card-btn'; webBtn.title = 'Open in browser'; webBtn.textContent = '🌐 Browser'
+  webBtn.setAttribute('aria-label', `Open ${title} in your browser`)
+  webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(url) })
+  wrap.append(webBtn)
+  if (open) bindLauncherButton(webBtn, open.key, ch => {
     const appBtn = document.createElement('button')
     appBtn.type = 'button'; appBtn.className = 'card-btn steam-btn'; appBtn.title = `Open in ${ch.label}`; appBtn.textContent = ch.label
     appBtn.setAttribute('aria-label', `Open ${title} in ${ch.label}`)
@@ -705,13 +709,8 @@ function makeCardActions (store, url, id, title, type) {
       if (open.cmd === 'openSteam') return openSteam(open.args[0])
       window.api[open.cmd](...open.args)
     })
-    wrap.append(appBtn)
-  }
-  const webBtn = document.createElement('button')
-  webBtn.type = 'button'; webBtn.className = 'card-btn'; webBtn.title = 'Open in browser'; webBtn.textContent = '🌐 Browser'
-  webBtn.setAttribute('aria-label', `Open ${title} in your browser`)
-  webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(url) })
-  wrap.append(webBtn)
+    return appBtn
+  })
   return wrap
 }
 
@@ -1092,19 +1091,18 @@ function makeWishlistRow (w, isNew = false) {
 function makeIconBtns (w) {
   const wrap     = document.createElement('div')
   wrap.className = 'wishlist-actions'
-  const ch = launcherOf(w.store)
   const storeName = gameStoreName(w.store)
-  if (ch) {
-    const appBtn = tmpl(`<button class="icon-btn" title="Open in launcher">${LOGO_PATH[w.store] ? logo(w.store) : escHtml(ch.label[0])}</button>`)
-    appBtn.title = `Open in ${ch.label}`
-    appBtn.setAttribute('aria-label', `Open ${w.name} in ${ch.label}`)
-    appBtn.addEventListener('click', e => { e.stopPropagation(); window.api.openInApp(w.store, w.url, w.id) })
-    wrap.append(appBtn)
-  }
   const webBtn = tmpl(`<button class="icon-btn" title="${w.cheapest ? `Open cheapest offer (${escHtml(w.cheapest.store)})` : 'Open in browser'}">${w.cheapest ? ARROW_DOWN : '↗'}</button>`)
   webBtn.setAttribute('aria-label', `Open ${w.name} at ${w.cheapest?.store || storeName} in browser`)
   webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(bestUrl(w)) })
   wrap.append(webBtn)
+  bindLauncherButton(webBtn, w.store, ch => {
+    const appBtn = tmpl(`<button class="icon-btn" title="Open in launcher">${LOGO_PATH[w.store] ? logo(w.store) : escHtml(ch.label[0])}</button>`)
+    appBtn.title = `Open in ${ch.label}`
+    appBtn.setAttribute('aria-label', `Open ${w.name} in ${ch.label}`)
+    appBtn.addEventListener('click', e => { e.stopPropagation(); window.api.openInApp(w.store, w.url, w.id) })
+    return appBtn
+  })
   return wrap
 }
 
@@ -1785,11 +1783,30 @@ function launcherPreference (store, key) {
   return { detected, choices, selected }
 }
 
+// A launcher probe can finish after the user has focused a game. Change only its app button.
+const launcherUpdates = new WeakMap()
+function bindLauncherButton (webBtn, store, makeButton) {
+  let button, key
+  const update = () => {
+    const chosen = launcherOf(store)
+    if (key === chosen?.key) return
+    key = chosen?.key
+    if (button && document.activeElement === button) webBtn.focus({ preventScroll: true })
+    button?.remove()
+    button = chosen && makeButton(chosen)
+    if (button) webBtn.before(button)
+  }
+  launcherUpdates.set(webBtn.parentElement, update)
+  update()
+}
+
 async function refreshLauncherPrefs () {
   state.launchers = await window.api.launchers().catch(() => state.launchers)
-  // Cards may already be visible behind the welcome guide.
   if (state.page === 'settings') renderLauncherPrefs()
-  else if (!deferRedraw()) navigate(state.page, false)
+  else if (!deferRedraw()) {
+    const page = document.getElementById(`page-${state.page}`)
+    page.querySelectorAll('.card-actions, .wishlist-actions').forEach(row => launcherUpdates.get(row)?.())
+  }
 }
 
 function renderLauncherPrefs () {
