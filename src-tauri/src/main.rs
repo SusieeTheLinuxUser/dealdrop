@@ -1018,18 +1018,13 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let notify_now = st.read(|d| d.settings.clone());
     if notify_now.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
     else {
-        st.edit_at(Some(generation), |d| {
-            remember_wishlist(&mut d.seen_sale_ids, &fresh, d.settings.wishlist_min_cut);
-            prune_sale_keys(&mut d.seen_sale_ids, &wishlist, &wishlist_errors);
-        });
+        // Prune stale keys, but do not record new qualifying sales: docs say those are kept only while alerts are on.
+        st.edit_at(Some(generation), |d| prune_sale_keys(&mut d.seen_sale_ids, &wishlist, &wishlist_errors));
     }
     notify_targets(app, st, generation, &fresh, &cs_unanswered); // setting a target is the opt-in, so no extra toggle
     if notify_now.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
     else if deals_error.is_none() {
-        st.edit(|s| {
-            remember_big_deals(&mut s.seen_deal_ids, &deals, s.settings.big_deal_min_cut);
-            prune_deal_ids(&mut s.seen_deal_ids, &deals);
-        });
+        st.edit(|s| prune_deal_ids(&mut s.seen_deal_ids, &deals));
     }
 
     Snapshot {

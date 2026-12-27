@@ -252,6 +252,7 @@ pub fn set(on: bool) -> Result<(), String> {
     // Turning it back on must clear Task Manager's disabled flag, or get() stays false.
     if on {
         let _ = reg(&["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "/v", "DealDrop", "/f"]);
+        if startup_disabled() { return Err("Windows still has start at login turned off".into()); }
     }
     Ok(())
 }
