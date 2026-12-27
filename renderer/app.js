@@ -570,10 +570,11 @@ function openSearchDialog () {
     input.setAttribute('aria-expanded', String(results.length > 0))
     select(results.length ? 0 : -1)
     if (input.value.trim()) announceStatus(`${results.length} result${results.length === 1 ? '' : 's'}`)
+    if (searchDialog) searchDialog.timer = null
   }
   input.addEventListener('input', () => { clearTimeout(searchDialog.timer); searchDialog.timer = setTimeout(update, 180) })
   input.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') && searchDialog?.timer) {
       clearTimeout(searchDialog.timer); update()
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -599,7 +600,7 @@ function openSearchResult (r) {
     if (!filteredSorted([r.item], r.page, fields).length) {
       if ('minDiscount' in filters) filters.minDiscount = 0
       if ('onSaleOnly' in filters) filters.onSaleOnly = false
-      if ('shop' in filters && r.item.shop && r.item.shop !== filters.shop) filters.shop = r.item.shop
+      if (filters.shop && r.item.shop && r.item.shop !== filters.shop) filters.shop = r.item.shop
     }
     document.getElementById(SEARCH_INPUTS[r.page]).value = r.title
   }
@@ -1179,7 +1180,7 @@ function renderWishlistDealPanel () {
     cheapestBtn.onclick = () => d.cheapest.url && openBrowser(d.cheapest.url)
   } else {
     cheapestPrice.textContent = '-'
-    cheapestSub.textContent = 'No third-party deals found for this game.'
+    cheapestSub.textContent = d.cheapestError ? 'Could not check other stores right now.' : 'No third-party deals found for this game.'
     cheapestBtn.style.display = 'none'
     cheapestBtn.onclick = null
   }
@@ -1280,6 +1281,11 @@ function salesSeenIds (sales, viewed, old) {
   const before = new Set(old)
   return Object.values(sales).flatMap(list => (list ?? []).map(d => d.id).filter(id => viewed.has(id) || before.has(id)))
 }
+// Hot deals: keep ids already seen that are still listed, and add the rows the current filter showed.
+function dealsSeenIds (deals, visibleIds, old) {
+  const before = new Set(old), vis = new Set(visibleIds)
+  return deals.filter(d => !hiddenTitle(d.title)).map(d => d.id).filter(id => vis.has(id) || before.has(id))
+}
 // Wishlist: same idea, keyed by wishlistKey — only the rows the current tab rendered become seen,
 // so a store tab that was never shown keeps its "New" tags.
 function wishlistSeenIds (wishlist, viewed, old) {
@@ -1295,7 +1301,7 @@ function markSeen (page) {
   // First run (nothing stored yet) records every store's sales; later only the tabs the user looked at
   const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales)
     : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist)
-    : page === 'deals' ? filteredSorted(state.deals, 'deals').filter(d => !hiddenTitle(d.title)).map(d => d.id)
+    : page === 'deals' && state.seen.deals ? dealsSeenIds(state.deals, filteredSorted(state.deals, 'deals').map(d => d.id), state.seen.deals)
     : seenIds(page)
   if (page === 'storesales') state.salesViewed = new Set()
   if (page === 'wishlist') state.wishlistViewed = new Set()

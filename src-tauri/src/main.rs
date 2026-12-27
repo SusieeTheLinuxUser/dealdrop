@@ -250,6 +250,8 @@ struct AppState {
     config_stuck: bool,
     /// A startup error, or the last failed write until a save succeeds.
     save_error: Mutex<Option<String>>,
+    /// Unreadable config was moved aside; kept until the process exits so a save cannot hide it.
+    config_reset: Mutex<Option<String>>,
     /// The config text as last written; `save` skips the write when it is unchanged, so the
     /// several `edit` calls per poll don't each serialize+fsync the whole file under the db lock.
     last_saved: Mutex<Option<String>>,
@@ -270,6 +272,7 @@ impl AppState {
             wake: Notify::new(),
             config_stuck: error.is_some(),
             save_error: Mutex::new(error),
+            config_reset: Mutex::new(None),
             last_saved: Mutex::new(None),
         }
     }
@@ -1033,7 +1036,11 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         // Report the outcome after this poll's writes, including successful retries.
         save_error: st.save_error.lock().unwrap().as_deref().map(|why| failure("Settings aren't being saved", why)),
         free_games, free_weekends, free_upcoming, free_loot, sales, live_sale, deals, deals_source, deals_error,
-        wishlist, wishlist_private, wishlist_errors, source_errors: source_errors.into_inner().unwrap(), last_checked: now_ms(),
+        wishlist, wishlist_private, wishlist_errors, source_errors: {
+            let mut errs = source_errors.into_inner().unwrap();
+            if let Some(note) = st.config_reset.lock().unwrap().clone() { errs.insert(0, note); }
+            errs
+        }, last_checked: now_ms(),
         proton: proton.tiers, steam_ids: proton.ids,
     }
 }
@@ -1807,7 +1814,7 @@ async fn open_deal_in_app(app: AppHandle, store: String, title: String, fallback
 fn window_minimize(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.minimize(); } }
 
 #[tauri::command]
-fn window_close(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
+fn window_close(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.close(); } }
 
 #[tauri::command]
 fn get_autostart() -> bool { autostart::get() }
@@ -1864,12 +1871,17 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 async fn wishlist_game_deals(app_id: String, name: String) -> Result<Value, String> {
     let ids = [app_id.clone()];
     let (steam, cheapest) = tokio::join!(steam_items(&ids), cheapest_for_steam_app(&app_id));
-    let steam = steam.map_err(|e| e)?.get(&app_id).and_then(|x| x.price.clone()).map(|p| json!({
+    let steam_error = steam.as_ref().err().cloned();
+    let steam = steam.ok().and_then(|m| m.get(&app_id).and_then(|x| x.price.clone())).map(|p| json!({
         "onSale": p.discount > 0, "discount": p.discount, "final": p.fin, "initial": p.initial, "formatted": p.formatted,
         "currency": p.currency,
     }));
-    let cheapest = cheapest?;
-    Ok(json!({ "appId": app_id, "gameName": name, "steam": steam, "cheapest": cheapest, "checkedAt": now_ms() }))
+    let cheapest_error = cheapest.as_ref().err().cloned();
+    let cheapest = cheapest.ok().flatten();
+    Ok(json!({
+        "appId": app_id, "gameName": name, "steam": steam, "steamError": steam_error,
+        "cheapest": cheapest, "cheapestError": cheapest_error, "checkedAt": now_ms()
+    }))
 }
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
@@ -1931,7 +1943,7 @@ fn main() {
                 && (path.with_extension("bad.json").exists() || path.with_extension("bad2.json").exists());
             app.manage(AppState::from_config(path, loaded));
             if reset {
-                *app.state::<AppState>().save_error.lock().unwrap() = Some(
+                *app.state::<AppState>().config_reset.lock().unwrap() = Some(
                     "config.json was unreadable and moved aside. Settings and sign-ins were reset.".into(),
                 );
             }

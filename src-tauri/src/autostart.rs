@@ -236,7 +236,10 @@ fn startup_disabled() -> bool {
     // Task Manager writes StartupApproved\Run; a leading 03 means the user turned it off.
     let Ok(out) = reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "/v", "DealDrop"]) else { return false };
     if !out.status.success() { return false; }
-    String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("03 00 00 00")
+    // `reg query` prints REG_BINARY without spaces, e.g. 03000000...
+    String::from_utf8_lossy(&out.stdout).split("REG_BINARY").nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|hex| hex.to_ascii_lowercase().starts_with("03"))
 }
 
 #[cfg(target_os = "windows")]
@@ -245,7 +248,12 @@ fn has_run_value(key: &str) -> bool { reg(&["query", key, "/v", "DealDrop"]).is_
 #[cfg(target_os = "windows")]
 pub fn set(on: bool) -> Result<(), String> {
     let path = if on { Some(exe()?) } else { None };
-    set_run_value(RUN, path.as_deref())
+    set_run_value(RUN, path.as_deref())?;
+    // Turning it back on must clear Task Manager's disabled flag, or get() stays false.
+    if on {
+        let _ = reg(&["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "/v", "DealDrop", "/f"]);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
