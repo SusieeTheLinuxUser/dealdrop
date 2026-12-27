@@ -128,6 +128,9 @@ assert.equal(JSON.stringify(h.salesSeenIds({ ...salesNow, steam: [...salesNow.st
 const dealsNow = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }, { id: 'd', title: 'D' }]
 assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // search one, leave: others stay seen
 assert.equal(JSON.stringify([...h.newIds(dealsNow.map(d => d.id), h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd']))]), '[]')
+h.state.settings.hidden = ['a']
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // hidden A stays seen
+h.state.settings.hidden = []
 
 // Wishlist: only discounted games count, a new sale after full price is a new key, hidden titles never light the dot
 const wish = (id, discount, name = id) => ({ store: 'gog', id, name, priceInfo: discount == null ? null : { discount } })
@@ -587,7 +590,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
     'function render () { calls.render++ }',
     'function fitDialog () {}',
-    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
+    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() }, launchers: async () => ({}) }',
     onbBetween('async function finish', '\n  function render'),
     onbBetween('async function onboardingSignIn', '\n  function start ()'),
   ].join('\n'), ctx)

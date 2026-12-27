@@ -43,9 +43,16 @@ pub fn use_host_dirs() {}
 /// `--user` unless this copy was installed system-wide (`app-path=` outside `~/.local/share/flatpak`).
 #[cfg(any(target_os = "linux", test))]
 fn installation(info: &str) -> &'static str {
+    installation_in(info, std::env::var("HOME").ok().as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn installation_in(info: &str, home: Option<&str>) -> &'static str {
     let path = info.lines().find_map(|l| l.strip_prefix("app-path=")).map(str::trim).unwrap_or("");
-    // System installs live under /var/lib/flatpak. A custom --user path is still a user install.
-    if path.is_empty() || path.starts_with("/var/lib/flatpak/") { "--system" } else { "--user" }
+    if path.is_empty() || path.starts_with("/var/lib/flatpak/") { return "--system"; }
+    if path.contains("/.local/share/flatpak/") { return "--user"; }
+    // Custom path: user only when it sits under this account's home. /opt/flatpak stays system.
+    if home.is_some_and(|h| !h.is_empty() && path.starts_with(h)) { "--user" } else { "--system" }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -166,8 +173,10 @@ mod tests {
         // The [Instance] section coming after other sections, with a system app-path
         let later = "[Application]\nname=com.dealdrop.desktop\n\n[Context]\nfilesystems=host\n\n[Instance]\ninstance-id=late\napp-path=/var/lib/flatpak/app/com.dealdrop.desktop/files\n";
         assert_eq!(installation(later), "--system");
-        let custom = "[Instance]\napp-path=/mnt/games/flatpak/app/com.dealdrop.desktop/files\n";
-        assert_eq!(installation(custom), "--user");
+        let custom_user = "[Instance]\napp-path=/home/me/flatpaks/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_user, Some("/home/me")), "--user");
+        let custom_system = "[Instance]\napp-path=/opt/flatpak/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_system, Some("/home/me")), "--system");
         assert_eq!(instance_id(later), Some("late"));
         // Only a value that trims to empty is no id
         assert_eq!(instance_id("[Instance]\ninstance-id=   \n"), None);

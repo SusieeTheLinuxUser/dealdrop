@@ -1404,7 +1404,10 @@ pub async fn cheapest_for_steam_app(app_id: &str) -> R<Option<Value>> {
 /// Lowest non-free `salePrice` in a CheapShark `deals?` list, as the detail panel's JSON.
 fn parse_cheapest_deal(deals: &Value, stores: &HashMap<String, String>) -> Option<Value> {
     let best = deals.as_array().into_iter().flatten()
-        .filter(|d| f(&d["salePrice"]) > 0.0)
+        .filter(|d| {
+            let Some(price) = money(&d["salePrice"]).filter(|p| *p > 0.0) else { return false };
+            money(&d["normalPrice"]).is_some_and(|r| r >= price)
+        })
         .min_by(|a, b| f(&a["salePrice"]).total_cmp(&f(&b["salePrice"])));
     best.and_then(|b| {
         let deal_id = s(&b["dealID"]);
@@ -2768,6 +2771,11 @@ pub(crate) mod unit {
         assert_eq!(only["store"], "store");
         assert!(super::parse_cheapest_deal(&json!([deals[1]]), &stores).is_none());
         assert!(super::parse_cheapest_deal(&json!([]), &stores).is_none());
+        let mixed = json!([
+            {"dealID":"bad","storeID":"1","salePrice":"1.00","normalPrice":"nope"},
+            {"dealID":"ok","storeID":"1","salePrice":"2.00","normalPrice":"10.00"}
+        ]);
+        assert_eq!(super::parse_cheapest_deal(&mixed, &stores).unwrap()["price"], 2.0);
     }
 
     #[test] fn store_list_cache_freshness_boundary() {

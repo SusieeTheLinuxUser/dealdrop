@@ -67,6 +67,8 @@
       return
     }
     api().state.settings.onboarded = true
+    api().state.launchers = await window.api.launchers().catch(() => api().state.launchers)
+    try { await api().loadData() } catch {}
     closeGuide()
   }
   function closeGuide () {

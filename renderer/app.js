@@ -143,6 +143,7 @@ const state = {
   launchers:    {},   // store -> { options:[{key,label}], chosen:{key,label}|null } from the backend
   salesTab:     'steam',
   salesViewed:  new Set(), // Store sales ids shown since the page was last marked seen
+  dealsViewed:  new Set(), // Hot deal ids shown since the page was last marked seen
   wishlistViewed: new Set(), // Wishlist keys shown on the current tab since the page was last marked seen
   pageShown:    false, // the open page has been painted with the window on screen (a `--hidden` start renders it unseen)
   redrawPending: false, // a poll arrived while a price-target editor was open; redraw when it closes
@@ -1097,7 +1098,7 @@ function makeWishlistRow (w, isNew = false) {
   main.append(thumb, info)
   main.addEventListener('click', () => w.store === 'steam' ? selectWishlistGame(w) : openBrowser(bestUrl(w)))
   const actions = makeIconBtns(w)
-  if (p?.currency === 'USD') actions.prepend(makeTargetBtn(w, row))
+  if (p?.currency === 'USD' || state.settings.priceTargets[targetKey(w)] != null) actions.prepend(makeTargetBtn(w, row))
   row.append(main, actions)
   return row
 }
@@ -1284,7 +1285,8 @@ function salesSeenIds (sales, viewed, old) {
 // Hot deals: keep ids already seen that are still listed, and add the rows the current filter showed.
 function dealsSeenIds (deals, visibleIds, old) {
   const before = new Set(old), vis = new Set(visibleIds)
-  return deals.filter(d => !hiddenTitle(d.title)).map(d => d.id).filter(id => vis.has(id) || before.has(id))
+  // Keep previously seen ids even when the title is hidden, so unhiding does not mark them New.
+  return deals.filter(d => before.has(d.id) || (vis.has(d.id) && !hiddenTitle(d.title))).map(d => d.id)
 }
 // Wishlist: same idea, keyed by wishlistKey — only the rows the current tab rendered become seen,
 // so a store tab that was never shown keeps its "New" tags.
@@ -1301,10 +1303,11 @@ function markSeen (page) {
   // First run (nothing stored yet) records every store's sales; later only the tabs the user looked at
   const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales)
     : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist)
-    : page === 'deals' && state.seen.deals ? dealsSeenIds(state.deals, filteredSorted(state.deals, 'deals').map(d => d.id), state.seen.deals)
+    : page === 'deals' && state.seen.deals ? dealsSeenIds(state.deals, [...state.dealsViewed], state.seen.deals)
     : seenIds(page)
   if (page === 'storesales') state.salesViewed = new Set()
   if (page === 'wishlist') state.wishlistViewed = new Set()
+  if (page === 'deals') state.dealsViewed = new Set()
   // A loaded wishlist with nothing on sale is a real empty set, so the first sale afterwards is new
   state.seen = mergeSeen(state.seen, page, ids, page === 'wishlist' ? state.wishlist.length > 0 : undefined)
   saveJson(SEEN_KEY, state.seen)
@@ -1392,6 +1395,7 @@ function renderDeals () {
     showEmptyState(emptyEl, 'No deals could be loaded right now.')
   }
   const fresh = unseen('deals')
+  if (state.page === 'deals') [...items, ...state.deals.filter(d => hiddenTitle(d.title))].forEach(d => state.dealsViewed.add(d.id))
   items.forEach(d => list.appendChild(makeDealRow(d, fresh.has(d.id))))
   updateResultCount('deals', items.length, state.deals.length)
 }
