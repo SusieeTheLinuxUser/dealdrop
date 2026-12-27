@@ -112,8 +112,8 @@ fn install_command(installation: &str, bundle: &std::path::Path) -> std::process
 fn restart_command(id: &str) -> std::process::Command {
     use std::process::Stdio;
     const SCRIPT: &str = r#"(i=0; while flatpak ps --columns=instance | grep -qx "$1"; do [ $i -ge 300 ] && exit 1; sleep 0.2; i=$((i+1)); done; exec flatpak run "$2") >/dev/null 2>&1 &"#;
-    let mut cmd = std::process::Command::new("flatpak-spawn");
-    cmd.args(["--host", "sh", "-c", SCRIPT, "sh", id, APP_ID])
+    let mut cmd = host_flatpak();
+    cmd.args(["sh", "-c", SCRIPT, "sh", id, APP_ID])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd
 }
@@ -230,9 +230,10 @@ mod tests {
         // The instance id travels as $1, never spliced into the script text
         let cmd = restart_command("0cf9 weird -id");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[..3], &["--host", "sh", "-c"]);
-        assert!(!args[3].contains("0cf9"), "the id must not be inside the script: {}", args[3]);
-        assert_eq!(&args[4..], &["sh", "0cf9 weird -id", APP_ID]);
+        let rest = restart_host_args(&args);
+        assert_eq!(&rest[..2], &["sh", "-c"]);
+        assert!(!rest[2].contains("0cf9"), "the id must not be inside the script: {}", rest[2]);
+        assert_eq!(&rest[3..], &["sh", "0cf9 weird -id", APP_ID]);
     }
 
     #[test]
@@ -288,9 +289,22 @@ mod tests {
         let cmd = restart_command("1234567");
         assert_eq!(cmd.get_program(), "flatpak-spawn");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[..3], &["--host", "sh", "-c"]);
-        let script = &args[3];
+        let rest = restart_host_args(&args);
+        assert_eq!(&rest[..2], &["sh", "-c"]);
+        let script = &rest[2];
         assert!(script.contains("flatpak ps") && script.contains("flatpak run"), "{script}");
-        assert_eq!(&args[4..], &["sh", "1234567", APP_ID]); // $1 = instance to wait for, $2 = the app
+        assert_eq!(&rest[3..], &["sh", "1234567", APP_ID]); // $1 = instance to wait for, $2 = the app
+    }
+
+    fn restart_host_args(args: &[String]) -> &[String] {
+        assert_eq!(args.first().map(String::as_str), Some("--host"));
+        if args.get(1).is_some_and(|a| a.starts_with("--env=FLATPAK_USER_DIR=")) { &args[2..] } else { &args[1..] }
+    }
+
+    #[test]
+    fn restart_command_forwards_the_same_host_env_as_other_flatpak_calls() {
+        let host: Vec<_> = host_flatpak().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let restart: Vec<_> = restart_command("1").get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&restart[..host.len()], host.as_slice());
     }
 }
