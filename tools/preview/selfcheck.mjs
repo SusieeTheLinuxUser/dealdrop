@@ -566,6 +566,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   const inner = { classList: { remove () {} }, removeAttribute () {} }
   const dialog = {
     removed: false,
+    contains: button => button === ctx.btn,
     remove () { this.removed = true },
     classList: { remove () {} },
     querySelector: sel => sel === '.onboarding-error' ? errEl : sel === '.onboarding-dialog' ? inner : null,
@@ -573,7 +574,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   const onbState = { settings: { onboarded: false }, onboardingOpen: true, page: 'free' }
   const calls = { save: 0, render: 0, renderSettings: 0, loadData: 0, accounts: null }
   const ctx = vm.createContext({
-    dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin,
+    dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin, step: 3,
     btn: { disabled: false, textContent: '' },
     document: { removeEventListener () {} },
     removeEventListener () {},
@@ -680,6 +681,25 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(ctx.btn.disabled, false)
   assert.equal(ctx.btn.textContent, 'Try again')
   assert.equal(calls.accounts, null)
+}
+{
+  // The sign-in window can outlive the Stores step or even the guide itself.
+  let cancel
+  const { ctx, errEl } = makeOnbCtx(async () => {}, () => new Promise((resolve, reject) => { cancel = reject }))
+  const pending = ctx.onboardingSignIn('steam', ctx.btn)
+  ctx.dialog = { contains: () => false, querySelector: () => errEl }
+  cancel('window closed')
+  await pending
+  assert.equal(errEl.textContent, '', 'the new guide must not report a previous sign-in error')
+}
+{
+  // A slow login must still load the account, but leave the current step alone.
+  const { ctx, calls } = makeOnbCtx(async () => {}, async () => ({ steam: { name: 'kai' } }))
+  const pending = ctx.onboardingSignIn('steam', ctx.btn)
+  ctx.step = 4
+  await pending
+  assert.equal(calls.loadData, 1)
+  assert.equal(calls.render, 0)
 }
 {
   // a rejected sign-in after the dialog closed stays quiet

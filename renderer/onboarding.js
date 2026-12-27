@@ -11,21 +11,19 @@
     { selector: null, title: 'Stay in the tray', copy: 'Closing this window hides DealDrop in the tray. Choose Quit from the tray menu to exit.' },
   ]
   const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b }
-  // Sign-in from the tour: the tour (or the whole dialog) can close while the store window is
-  // still open, so every step after the await first checks that the dialog still exists.
+  // The store window can outlive this step or even the whole guide.
   async function onboardingSignIn (key, b) {
     if (!dialog) return
-    saveFailed = false
-    dialog.querySelector('.onboarding-error').textContent = ''
+    if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = ''
     b.disabled = true; b.textContent = 'Opening…'
     try {
       api().setAccounts(await window.api.login(key))
       await api().loadData() // even after the tour closed: the new account's data must still load
-      if (!dialog) return
+      if (!dialog || step !== 3) return
       render()
     } catch {
-      if (!dialog) return
-      dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
+      if (!dialog?.contains(b)) return
+      if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
       b.disabled = false; b.textContent = 'Try again'
     }
   }
@@ -104,8 +102,9 @@
     const focusKey = dialog.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null
     const stepChanged = lastAnnouncedStep !== step
     const settings = state.settings, body = dialog.querySelector('.onboarding-content')
-    saveFailed = false
-    dialog.querySelector('.onboarding-error').textContent = ''
+    // A login completing after a failed Skip must leave the warning and Escape route intact.
+    if (stepChanged) saveFailed = false
+    if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = ''
     dialog.querySelector('.onboarding-count').textContent = 'Step ' + (step + 1) + ' of 5'
     if (lastAnnouncedStep !== step) {
       dialog.querySelector('.onboarding-sr-only').textContent = 'Step ' + (step + 1) + ' of 5: ' + labels[step]
