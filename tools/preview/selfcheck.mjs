@@ -130,6 +130,7 @@ assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd']
 assert.equal(JSON.stringify([...h.newIds(dealsNow.map(d => d.id), h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd']))]), '[]')
 h.state.settings.hidden = ['a']
 assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // hidden A stays seen
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['a', 'b'], ['b'])), '["a","b"]') // viewed then hidden stays seen
 h.state.settings.hidden = []
 
 // Wishlist: only discounted games count, a new sale after full price is a new key, hidden titles never light the dot

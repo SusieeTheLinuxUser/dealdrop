@@ -1285,8 +1285,8 @@ function salesSeenIds (sales, viewed, old) {
 // Hot deals: keep ids already seen that are still listed, and add the rows the current filter showed.
 function dealsSeenIds (deals, visibleIds, old) {
   const before = new Set(old), vis = new Set(visibleIds)
-  // Keep previously seen ids even when the title is hidden, so unhiding does not mark them New.
-  return deals.filter(d => before.has(d.id) || (vis.has(d.id) && !hiddenTitle(d.title))).map(d => d.id)
+  // Hidden titles are recorded as viewed too, so unhiding one does not mark it New.
+  return deals.filter(d => before.has(d.id) || vis.has(d.id)).map(d => d.id)
 }
 // Wishlist: same idea, keyed by wishlistKey — only the rows the current tab rendered become seen,
 // so a store tab that was never shown keeps its "New" tags.
