@@ -1609,7 +1609,7 @@ const NOTIFICATION_TOGGLES = [
   { key: 'notifyWishlistSale', label: 'Wishlist game on sale', sub: 'Steam, GOG & Epic wishlist games', threshold: 'wishlistMinCut', cuts: [10, 20, 30, 50, 75] },
   { key: 'notifyBigDeal', label: 'Big deal', sub: 'Hot deals list (CheapShark)', threshold: 'bigDealMinCut', cuts: [50, 60, 75, 85, 90] },
 ]
-window.dealDropOnboarding = { state, baseThemes: BASE_THEMES, lookToggles: LOOK_TOGGLES, notificationToggles: NOTIFICATION_TOGGLES, applyTheme, setAccounts, loadData, renderSettings, closeShortcutsDialog }
+window.dealDropOnboarding = { state, baseThemes: BASE_THEMES, lookToggles: LOOK_TOGGLES, notificationToggles: NOTIFICATION_TOGGLES, applyTheme, setAccounts, loadData, renderSettings, closeShortcutsDialog, launcherPreference, refreshLauncherPrefs }
 
 // A sale starting switches to its theme once. If the user picks something else, lastSaleTheme
 // stays set, so a restart doesn't switch back. When the sale ends its theme is dropped.
@@ -1777,6 +1777,21 @@ async function renderAutostart () {
 }
 
 // "Open GOG/Epic games in": Auto prefers the store's own client.
+function launcherPreference (store, key) {
+  const detected = state.launchers[store]?.options ?? []
+  const choices = [{ key: 'auto', label: 'Auto' }, ...detected, { key: 'browser', label: 'Browser' }]
+  // An unavailable saved launcher falls back to Auto. Only a user action changes the saved key.
+  const selected = choices.some(c => c.key === state.settings[key]) ? state.settings[key] : 'auto'
+  return { detected, choices, selected }
+}
+
+async function refreshLauncherPrefs () {
+  state.launchers = await window.api.launchers().catch(() => state.launchers)
+  // Cards may already be visible behind the welcome guide.
+  if (state.page === 'settings') renderLauncherPrefs()
+  else if (!deferRedraw()) navigate(state.page, false)
+}
+
 function renderLauncherPrefs () {
   const con = document.getElementById('launcher-prefs')
   const focused = con.contains(document.activeElement) && document.activeElement.dataset.pref
@@ -1788,24 +1803,22 @@ function renderLauncherPrefs () {
     const copy = document.createElement('div')
     const label = document.createElement('div'); label.className = 'setting-label'; label.textContent = `Open ${shortName} games in`
     const sub = document.createElement('div'); sub.className = 'setting-sub'
-    const detected = state.launchers[store]?.options ?? []
+    const { detected, choices, selected } = launcherPreference(store, key)
     sub.textContent = detected.length ? 'Detected: ' + detected.map(o => o.label).join(', ') : 'No launcher detected — opens in the browser'
     copy.append(label, sub)
     const grid = document.createElement('div'); grid.className = 'theme-grid launcher-pref-grid'
     grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', label.textContent)
     row.append(copy, grid)
-    const choices = [{ key: 'auto', label: 'Auto' }, ...(state.launchers[store]?.options ?? []), { key: 'browser', label: 'Browser' }]
     choices.forEach(c => {
       const b = document.createElement('button')
-      b.className = 'theme-chip' + (state.settings[key] === c.key ? ' active' : '')
+      b.className = 'theme-chip' + (selected === c.key ? ' active' : '')
       b.textContent = c.label
       b.dataset.pref = `${store}:${c.key}`
-      b.setAttribute('aria-pressed', String(state.settings[key] === c.key))
+      b.setAttribute('aria-pressed', String(selected === c.key))
       b.addEventListener('click', async () => {
         state.settings[key] = c.key
         await persistSettings(state.settings)
-        state.launchers = await window.api.launchers().catch(() => state.launchers)
-        renderLauncherPrefs()
+        await refreshLauncherPrefs()
       })
       grid.appendChild(b)
     })

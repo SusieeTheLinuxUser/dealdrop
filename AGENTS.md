@@ -111,4 +111,4 @@ Steps: [docs/releasing.md](docs/releasing.md). What must not go wrong:
 - Hidden games are still recorded as seen, so unhiding one doesn't announce it.
 - Tray and sidebar counts stay at 20% off, whatever the notification setting says.
 - No ProtonDB badge is better than a wrong one.
-- GOG opens in GOG Galaxy or the browser only.
+- GOG opens in GOG Galaxy or the browser only. Keep the guide and Settings on the same `launcherPreference` helper.

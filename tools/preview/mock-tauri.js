@@ -123,9 +123,9 @@
   }
   const emitters = new Set()
   const launcherOptions = {
-    steam: [{ key: 'native', label: 'Steam' }],
+    steam: [{ key: 'native', label: 'Steam app' }],
     gog: [{ key: 'native', label: 'GOG Galaxy' }],
-    epic: [{ key: 'native', label: 'Epic Games' }, { key: 'heroic', label: 'Heroic' }],
+    epic: [{ key: 'native', label: 'Epic app' }],
   }
   const launchers = () => Object.fromEntries(Object.entries(launcherOptions).map(([store, options]) => {
     const pref = store === 'gog' ? settings.launcherGog : store === 'epic' ? settings.launcherEpic : 'auto'

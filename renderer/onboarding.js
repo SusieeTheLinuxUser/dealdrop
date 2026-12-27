@@ -1,6 +1,7 @@
 (() => {
   let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1, saving = false
   let tourOverlay = null, tourIndex = -1, saveFailed = false
+  let launchersChanged = false
   const api = () => window.dealDropOnboarding
   const labels = ['Welcome', 'Appearance', 'Notifications', 'Stores & launchers', 'Done']
   const tourStops = [
@@ -67,7 +68,7 @@
       return
     }
     api().state.settings.onboarded = true
-    closeGuide()
+    return closeGuide()
   }
   function closeGuide () {
     saving = false
@@ -76,6 +77,11 @@
     document.removeEventListener('keydown', keydown); removeEventListener('resize', fitDialog); dialog.remove(); dialog = null
     if (api().state.page === 'settings') api().renderSettings()
     returnFocus?.focus?.()
+    // Even after a failed disk write, the backend keeps the choices for this session.
+    if (launchersChanged) {
+      launchersChanged = false
+      return api().refreshLauncherPrefs()
+    }
   }
   function keydown (e) {
     if (e.key === 'Escape') {
@@ -156,8 +162,10 @@
           const shortName = name === 'Epic Games' ? 'Epic' : name
           label.textContent = 'Open ' + shortName + ' games in '
           const select = document.createElement('select'); select.setAttribute('aria-label', 'Open ' + shortName + ' games in')
-          ;[{key:'auto',label:'Auto'}, ...state.launchers[key].options, {key:'browser',label:'Browser'}].forEach(o => { const option = document.createElement('option'); option.value = o.key; option.textContent = o.label; select.appendChild(option) })
-          select.value = settings[pref] || 'auto'; select.addEventListener('change', () => { settings[pref] = select.value })
+          const { choices, selected } = api().launcherPreference(key, pref)
+          choices.forEach(o => { const option = document.createElement('option'); option.value = o.key; option.textContent = o.label; select.appendChild(option) })
+          select.value = selected
+          select.addEventListener('change', () => { settings[pref] = select.value; launchersChanged = true })
           label.appendChild(select); body.appendChild(label)
         }
       })

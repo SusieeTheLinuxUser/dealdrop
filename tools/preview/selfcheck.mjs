@@ -580,8 +580,10 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     window: {},
   })
   vm.runInContext([
-    'var dialog = globalThis.dialog, returnFocus = null, saving = false, tourOverlay = null, saveFailed = false',
-    'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
+    'var dialog = globalThis.dialog, returnFocus = null, saving = false, tourOverlay = null, saveFailed = false, launchersChanged = false',
+    'const api = () => ({ state: onbState, refreshLauncherPrefs, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
+    'const state = onbState, deferRedraw = () => false, navigate = page => { calls.page = page }',
+    between('function launcherPreference (', '\nfunction renderLauncherPrefs ('),
     'function render () { calls.render++ }',
     'function fitDialog () {}',
     'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() } }',
@@ -589,6 +591,25 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     onbBetween('async function onboardingSignIn', '\n  function start ()'),
   ].join('\n'), ctx)
   return { ctx, errEl, dialog, onbState, calls }
+}
+{
+  // Finishing with Browser must remove the launcher button even on already loaded cards.
+  const native = { key: 'native', label: 'GOG Galaxy' }
+  const { ctx, onbState, calls } = makeOnbCtx(async s => { calls.saved = s.launcherGog })
+  onbState.launchers = { gog: { options: [native], chosen: native } }
+  const gog = () => ctx.launcherPreference('gog', 'launcherGog')
+  assert.deepEqual(Array.from(gog().choices, c => c.key), ['auto', 'native', 'browser'])
+  assert.equal(gog().selected, 'auto')
+  onbState.settings.launcherGog = 'lutris'
+  assert.equal(gog().selected, 'auto')
+  assert.equal(onbState.settings.launcherGog, 'lutris')
+  onbState.settings.launcherGog = 'browser'
+  assert.equal(gog().selected, 'browser')
+  ctx.launchersChanged = true
+  ctx.window.api.launchers = async () => ({ gog: { options: [native], chosen: calls.saved === 'browser' ? null : native } })
+  await ctx.finish()
+  assert.equal(onbState.launchers.gog.chosen, null)
+  assert.equal(calls.page, 'free')
 }
 {
   // a failed save keeps the dialog open, says so, and does not claim onboarded
