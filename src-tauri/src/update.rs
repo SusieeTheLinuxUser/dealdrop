@@ -55,14 +55,28 @@ fn installation_in(info: &str, home: Option<&str>) -> &'static str {
     if home.is_some_and(|h| !h.is_empty() && path.starts_with(h)) { "--user" } else { "--system" }
 }
 
+/// `flatpak-spawn --host` uses the helper's environment, so a custom `FLATPAK_USER_DIR` must be passed through.
+#[cfg(any(target_os = "linux", test))]
+fn host_flatpak() -> std::process::Command {
+    let mut cmd = std::process::Command::new("flatpak-spawn");
+    cmd.arg("--host");
+    if let Ok(dir) = std::env::var("FLATPAK_USER_DIR") {
+        if !dir.is_empty() { cmd.arg(format!("--env=FLATPAK_USER_DIR={dir}")); }
+    }
+    cmd
+}
+
 /// Ask the host which default installation owns this copy. Path guesses miss a user install on `/mnt`.
 #[cfg(target_os = "linux")]
 fn installation_flag(info: &str) -> String {
     let path = info.lines().find_map(|l| l.strip_prefix("app-path=")).map(str::trim).unwrap_or("");
     if !path.is_empty() {
         for flag in ["--user", "--system"] {
-            let out = std::process::Command::new("timeout")
-                .args(["-k", "1", "5", "flatpak-spawn", "--host", "flatpak", "info", flag, "--show-location", APP_ID])
+            let mut cmd = std::process::Command::new("timeout");
+            cmd.args(["-k", "1", "5"]);
+            let host = host_flatpak();
+            cmd.arg(host.get_program()).args(host.get_args());
+            let out = cmd.args(["flatpak", "info", flag, "--show-location", APP_ID])
                 .output().ok().filter(|o| o.status.success());
             let Some(out) = out else { continue };
             let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -70,6 +84,8 @@ fn installation_flag(info: &str) -> String {
                 return flag.into();
             }
         }
+        // Host lookup missed: a path outside the default system tree is a user install.
+        if !path.starts_with("/var/lib/flatpak/") { return "--user".into(); }
     }
     installation(info).into()
 }
@@ -82,8 +98,7 @@ fn instance_id(info: &str) -> Option<&str> {
 /// The host command that installs `bundle` over this copy (`installation` is `--user`/`--system`).
 #[cfg(any(target_os = "linux", test))]
 fn install_command(installation: &str, bundle: &std::path::Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("flatpak-spawn");
-    cmd.arg("--host");
+    let mut cmd = host_flatpak();
     // A system-wide install needs the password, but `-y` stops polkit asking, and without `-y`
     // flatpak answers its own "Proceed?" with no when there's no terminal. pkexec asks first.
     if installation == "--system" { cmd.arg("pkexec"); }
@@ -111,7 +126,10 @@ const REPO_REMOTE: &str = "dealdrop";
 #[cfg(any(target_os = "linux", test))]
 fn origin_command(installation: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("timeout");
-    cmd.args(["-k", "1", "5", "flatpak-spawn", "--host", "flatpak", "info", installation, "--show-origin", APP_ID]);
+    cmd.args(["-k", "1", "5"]);
+    let host = host_flatpak();
+    cmd.arg(host.get_program()).args(host.get_args());
+    cmd.args(["flatpak", "info", installation, "--show-origin", APP_ID]);
     cmd
 }
 
