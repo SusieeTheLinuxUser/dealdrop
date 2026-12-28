@@ -673,6 +673,28 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(onbState.settings.onboarded, false)
 }
 {
+  // An edit after a failed Skip invalidates the Escape shortcut for that failed write.
+  const writes = []
+  const { ctx, controls, dialog, errEl, onbState } = makeOnbCtx(async settings => {
+    writes.push(settings.launcherGog)
+    if (writes.length === 1) throw Error('disk full')
+  })
+  onbState.settings.launcherGog = 'auto'
+  onbState.launchers.gog = { options: [{ key: 'native', label: 'GOG Galaxy' }] }
+  ctx.render()
+  await ctx.finish()
+  assert.match(errEl.textContent, /Couldn't save/)
+  const select = controls().find(c => c.tag === 'select')
+  select.value = 'browser'
+  select.change()
+  ctx.keydown({ key: 'Escape', preventDefault () {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes, ['auto', 'browser'])
+  assert.equal(errEl.textContent, '')
+  assert.equal(dialog.removed, true)
+  assert.equal(onbState.settings.onboarded, true)
+}
+{
   // A sale-theme save can read the shared settings before Finish gets its answer.
   let rejectFinish
   const writes = []

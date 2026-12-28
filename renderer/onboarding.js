@@ -130,12 +130,19 @@
     body.replaceChildren()
     const title = document.createElement('h2'); title.id = 'onboarding-title'; title.textContent = labels[step]; body.appendChild(title)
     const p = text => { const el = document.createElement('p'); el.className = 'onboarding-copy'; el.textContent = text; body.appendChild(el) }
+    // Escape may skip a failed write only while those same choices are still on screen.
+    const setChoice = (key, value) => {
+      settings[key] = value
+      if (!saveFailed) return
+      saveFailed = false
+      dialog.querySelector('.onboarding-error').textContent = ''
+    }
     const toggle = row => {
       const wrap = document.createElement('div'); wrap.className = 'onboarding-toggle-row'
       const copy = document.createElement('div'), label = document.createElement('strong'), sub = document.createElement('small')
       label.textContent = row.label; sub.className = 'onboarding-sub'; sub.textContent = row.sub; copy.append(label, sub)
       if (row.gamerpower) { sub.replaceChildren(document.createTextNode('Epic, Steam, GOG & ')); const a = document.createElement('a'); a.href = '#'; a.dataset.href = 'https://www.gamerpower.com'; a.textContent = 'GamerPower'; sub.append(a, document.createTextNode(' giveaways')) }
-      const b = button('', 'onboarding-toggle' + (settings[row.key] ? ' on' : ''), () => { settings[row.key] = !settings[row.key]; b.classList.toggle('on', settings[row.key]); b.setAttribute('aria-pressed', String(settings[row.key])); if (row.key === 'rounded' || row.key === 'effects') api().applyTheme() })
+      const b = button('', 'onboarding-toggle' + (settings[row.key] ? ' on' : ''), () => { setChoice(row.key, !settings[row.key]); b.classList.toggle('on', settings[row.key]); b.setAttribute('aria-pressed', String(settings[row.key])); if (row.key === 'rounded' || row.key === 'effects') api().applyTheme() })
       b.setAttribute('aria-label', row.label); b.setAttribute('aria-pressed', String(Boolean(settings[row.key])))
       wrap.append(copy, b); return wrap
     }
@@ -145,7 +152,7 @@
       const themes = document.createElement('div'); themes.className = 'onboarding-themes'
       Object.entries(baseThemes).forEach(([key, theme]) => {
         const selected = settings.theme === key || (!baseThemes[settings.theme] && settings.baseTheme === key)
-        const b = button('', 'onboarding-choice' + (selected ? ' active' : ''), () => { api().state.onboardingThemePicked = true; settings.theme = key; settings.baseTheme = key; applyTheme(); render() })
+        const b = button('', 'onboarding-choice' + (selected ? ' active' : ''), () => { api().state.onboardingThemePicked = true; setChoice('theme', key); settings.baseTheme = key; applyTheme(); render() })
         b.dataset.focusKey = 'theme-' + key; b.setAttribute('aria-pressed', String(selected))
         const swatch = document.createElement('span'); swatch.className = 'onboarding-swatch'; swatch.setAttribute('aria-hidden', 'true')
         theme.sw.forEach((_, i) => { const color = document.createElement('i'); color.className = 'onboarding-swatch-color ' + key + '-' + i; swatch.appendChild(color) })
@@ -158,7 +165,7 @@
       notificationToggles.forEach(row => body.appendChild(toggle(row)))
       const label = document.createElement('strong'); label.className = 'onboarding-label'; label.textContent = 'Check every'; body.appendChild(label)
       const choices = document.createElement('div'); choices.className = 'onboarding-choices'
-      ;[15,60,240,720].forEach(n => { const name = n < 60 ? n + ' min' : n / 60 + ' hr'; const b = button(name, 'onboarding-choice' + (settings.checkInterval === n ? ' active' : ''), () => { settings.checkInterval = n; render() }); b.dataset.focusKey = 'interval-' + n; b.setAttribute('aria-pressed', String(settings.checkInterval === n)); choices.appendChild(b) })
+      ;[15,60,240,720].forEach(n => { const name = n < 60 ? n + ' min' : n / 60 + ' hr'; const b = button(name, 'onboarding-choice' + (settings.checkInterval === n ? ' active' : ''), () => { setChoice('checkInterval', n); render() }); b.dataset.focusKey = 'interval-' + n; b.setAttribute('aria-pressed', String(settings.checkInterval === n)); choices.appendChild(b) })
       body.appendChild(choices)
     }
     if (step === 3) {
@@ -175,7 +182,7 @@
           const { choices, selected } = api().launcherPreference(key, pref)
           choices.forEach(o => { const option = document.createElement('option'); option.value = o.key; option.textContent = o.label; select.appendChild(option) })
           select.value = selected
-          select.addEventListener('change', () => { settings[pref] = select.value; launchersChanged = true })
+          select.addEventListener('change', () => { setChoice(pref, select.value); launchersChanged = true })
           label.appendChild(select); body.appendChild(label)
         }
       })
