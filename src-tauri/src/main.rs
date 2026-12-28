@@ -250,6 +250,8 @@ struct AppState {
     config_stuck: bool,
     /// A startup error, or the last failed write until a save succeeds.
     save_error: Mutex<Option<String>>,
+    /// Unreadable config was moved aside; kept until the process exits so a save cannot hide it.
+    config_reset: Mutex<Option<String>>,
     /// The config text as last written; `save` skips the write when it is unchanged, so the
     /// several `edit` calls per poll don't each serialize+fsync the whole file under the db lock.
     last_saved: Mutex<Option<String>>,
@@ -270,6 +272,7 @@ impl AppState {
             wake: Notify::new(),
             config_stuck: error.is_some(),
             save_error: Mutex::new(error),
+            config_reset: Mutex::new(None),
             last_saved: Mutex::new(None),
         }
     }
@@ -328,7 +331,11 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
 }
 
 fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 // ─── Tray ─────────────────────────────────────────────────────────────────────
@@ -642,8 +649,23 @@ fn live_sale_key(live: Option<&LiveSale>) -> &str { live.map_or("steam-sale", |l
 
 /// The generic key and a themed key are one sale seen two ways (the banner rotates in and out of
 /// the spotlight), so only a sale starting from nothing, or a different themed sale, is new.
-fn is_new_sale(last: Option<&str>, key: &str) -> bool {
-    last.is_none_or(|l| l != key && l != "steam-sale" && key != "steam-sale")
+/// A dated key (`winter@2026-12-17`) is a new sale when the same theme comes back next year.
+fn is_new_sale<'a>(last: Option<&'a str>, key: &'a str) -> bool {
+    last.is_none_or(|l| {
+        let theme = |k: &'a str| k.split('@').next().unwrap_or(k);
+        let (lt, kt) = (theme(l), theme(key));
+        if lt == kt || lt == "steam-sale" || kt == "steam-sale" {
+            match (l.split_once('@'), key.split_once('@')) {
+                (Some((_, a)), Some((_, b))) => a != b,
+                _ => false,
+            }
+        } else { true }
+    })
+}
+
+/// Theme key plus the calendar start, so next year's sale of the same theme still notifies.
+fn sale_memory_key(theme: &str, now_ms: u64) -> String {
+    calendar_sale_on(now_ms).map(|s| format!("{theme}@{}", s.start)).unwrap_or_else(|| theme.to_string())
 }
 
 /// (new `last_sale_key`, new off-poll count) after a sale-detection poll. On "on", the themed
@@ -653,7 +675,10 @@ fn is_new_sale(last: Option<&str>, key: &str) -> bool {
 /// when it flips back.
 fn sale_key_after_poll(on: bool, key: &str, last_sale_key: Option<String>, off_polls: u64) -> (Option<String>, u64) {
     if on {
-        let set = key != "steam-sale" || last_sale_key.is_none();
+        let theme = key.split('@').next().unwrap_or(key);
+        // A poll finishing just after the calendar cutoff can lose this sale's date.
+        let drops_date = last_sale_key.as_deref().and_then(|k| k.split_once('@')).is_some_and(|(old, _)| old == key);
+        let set = !drops_date && (theme != "steam-sale" || last_sale_key.is_none());
         (if set { Some(key.to_string()) } else { last_sale_key }, 0)
     } else {
         let n = off_polls + 1;
@@ -673,6 +698,17 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let (settings, steam_id, gog, epic) = st.read(|d| {
         (d.settings.clone(), d.steam_id.clone(), d.gog.clone(), d.epic.clone())
     });
+    if let Some(id) = &steam_id {
+        let stale = st.read(|d| d.steam_profile.as_ref().is_some_and(|p| p.name.starts_with("Steam user ")));
+        if stale {
+            let (name, avatar) = steam_profile(id).await;
+            if !name.starts_with("Steam user ") {
+                st.edit(|d| if d.steam_id.as_deref() == Some(id.as_str()) {
+                    d.steam_profile = Some(SteamProfile { steam_id: id.clone(), name, avatar });
+                });
+            }
+        }
+    }
     let prev = st.snapshot.lock().unwrap().as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
 
     let source_errors = Mutex::new(Vec::<String>::new());
@@ -688,7 +724,11 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         match fdc.get_or_init(featured_categories).await {
             // The calendar keeps a major sale "on" even when Steam's spotlight no longer advertises it.
             Ok(v) => Ok(combine_sale(sale_from_featured(v), now_ms())),
-            Err(e) => Err(e.clone()),
+            // A failed Steam reply still leaves the calendar: a live sale must not vanish.
+            Err(e) => {
+                let pair = combine_sale((false, None), now_ms());
+                if pair.0 { Ok(pair) } else { Err(e.clone()) }
+            }
         }
     };
     let weekends = async {
@@ -718,13 +758,13 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let live_sale = match sale_res {
         Ok((on, live)) => {
             // Keyed on the stable theme key: the banner's display text can change during one sale.
-            let key = live_sale_key(live.as_ref());
-            if on && settings.notify_major_sale && st.read(|d| is_new_sale(d.last_sale_key.as_deref(), key)) {
+            let key = sale_memory_key(live_sale_key(live.as_ref()), now_ms());
+            if on && settings.notify_major_sale && st.read(|d| is_new_sale(d.last_sale_key.as_deref(), &key)) {
                 let name = live.as_ref().map_or("Steam Sale", |l| l.name.as_str());
                 notify(app, "🎉 Steam sale started!", &format!("{name} is live — go grab some deals."));
             }
             st.edit(|d| {
-                let (k, n) = sale_key_after_poll(on, key, d.last_sale_key.clone(), d.sale_off_polls);
+                let (k, n) = sale_key_after_poll(on, &key, d.last_sale_key.clone(), d.sale_off_polls);
                 d.last_sale_key = k;
                 d.sale_off_polls = n;
             });
@@ -777,7 +817,11 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     let raw_free_weekends: Vec<Free> = src[4].2.clone();
     let free_games = dedupe_free(raw_free_games.clone());
     let free_weekends = dedupe_free(raw_free_weekends.clone());
-    let free_loot = drop_listed_loot(free_loot, &free_games);
+    let free_loot = drop_listed_loot(open_on(free_loot, now_days), &free_games);
+    let free_upcoming: Vec<Free> = free_upcoming.into_iter()
+        .filter(|g| g.starts.as_deref().is_none_or(|s| !iso8601_past(s, now_ms())))
+        .filter(|g| g.end_date.as_deref().is_none_or(|e| !iso8601_past(e, now_ms())))
+        .collect();
     let deals_of = |name: &str, r: R<Vec<Deal>>, old: &Vec<Deal>| r.unwrap_or_else(|e| { eprintln!("[{name}] {e}"); source_errors.lock().unwrap().push(failure(name, &e)); old.clone() });
     let sales = Sales {
         steam: deals_of("Steam sales", ss, &prev.sales.steam),
@@ -786,8 +830,6 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
     };
     let (mut deals, deals_source, deals_error, cs_stores) = hot;
     if deals_error.is_some() { deals = prev.deals.clone(); } else { carry_deal_lowest(&mut deals, &prev.deals); } // keep the last good hot deals
-
-    let free_loot = drop_listed_loot(free_loot, &free_games);
 
     // 3. Wishlists. The three stores are independent, each a chain of requests: fetch them in
     // parallel. Drop a store's rows when that sign-in changed during this poll:
@@ -812,10 +854,14 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
         let started = t.refresh_token.clone();
         match fresh_tokens(app, st, t, true).await {
             Ok(t) if same_refresh(st, true, &t.refresh_token) => {
-                if t.avatar.is_none() {
-                    if let Some(a) = stores::gog_user(&t.access_token).await.3 {
-                        st.edit(|d| if let Some(g) = d.gog.as_mut() { if g.refresh_token == t.refresh_token { g.avatar = Some(a) } });
-                    }
+                if t.avatar.is_none() || t.name == "GOG user" {
+                    let (name, _, _, avatar) = stores::gog_user(&t.access_token).await;
+                    st.edit(|d| if let Some(g) = d.gog.as_mut() {
+                        if g.refresh_token == t.refresh_token {
+                            if name != "GOG user" { g.name = name; }
+                            if let Some(a) = avatar { g.avatar = Some(a); }
+                        }
+                    });
                 }
                 let res = if same_refresh(st, true, &t.refresh_token) { stores::gog_wishlist(&t.access_token).await } else { Ok(vec![]) };
                 if same_refresh(st, true, &t.refresh_token) { res } else { Ok(vec![]) }
@@ -971,15 +1017,27 @@ async fn run_poll(app: &AppHandle, st: &AppState, generation: u64) -> Snapshot {
 
     // Restored rows carry last poll's prices: a failed store keeps its sale and target state instead of firing on them.
     let fresh = answered_rows(&wishlist, &wishlist_errors);
-    if settings.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
+    let notify_now = st.read(|d| d.settings.clone());
+    if notify_now.notify_wishlist_sale { notify_wishlist(app, st, generation, &fresh, &wishlist, &wishlist_errors, &proton); }
+    else {
+        // Prune stale keys, but do not record new qualifying sales: docs say those are kept only while alerts are on.
+        st.edit_at(Some(generation), |d| prune_sale_keys(&mut d.seen_sale_ids, &wishlist, &wishlist_errors));
+    }
     notify_targets(app, st, generation, &fresh, &cs_unanswered); // setting a target is the opt-in, so no extra toggle
-    if settings.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
+    if notify_now.notify_big_deal { notify_big_deals(app, st, &deals, deals_error.is_none(), &proton); }
+    else if deals_error.is_none() {
+        st.edit(|s| prune_deal_ids(&mut s.seen_deal_ids, &deals));
+    }
 
     Snapshot {
         // Report the outcome after this poll's writes, including successful retries.
         save_error: st.save_error.lock().unwrap().as_deref().map(|why| failure("Settings aren't being saved", why)),
         free_games, free_weekends, free_upcoming, free_loot, sales, live_sale, deals, deals_source, deals_error,
-        wishlist, wishlist_private, wishlist_errors, source_errors: source_errors.into_inner().unwrap(), last_checked: now_ms(),
+        wishlist, wishlist_private, wishlist_errors, source_errors: {
+            let mut errs = source_errors.into_inner().unwrap();
+            if let Some(note) = st.config_reset.lock().unwrap().clone() { errs.insert(0, note); }
+            errs
+        }, last_checked: now_ms(),
         proton: proton.tiers, steam_ids: proton.ids,
     }
 }
@@ -1275,6 +1333,9 @@ fn snap_cuts(settings: &mut Settings) {
     settings.check_interval = settings.check_interval.clamp(5, 1440);
     settings.wishlist_min_cut = clamp_cut(settings.wishlist_min_cut, &WISHLIST_CUTS);
     settings.big_deal_min_cut = clamp_cut(settings.big_deal_min_cut, &BIG_DEAL_CUTS);
+    for launcher in [&mut settings.launcher_gog, &mut settings.launcher_epic] {
+        if !matches!(launcher.as_str(), "auto" | "native" | "browser") { *launcher = "auto".into(); }
+    }
 }
 
 fn sale_key(w: &WishItem) -> String { format!("{}:{}", w.store, w.id) }
@@ -1425,8 +1486,14 @@ fn notify_big_deals(app: &AppHandle, st: &AppState, deals: &[Deal], deals_ok: bo
 
 /// Every deal at the cut is recorded, hidden ones too, so unhiding one does not announce it as new.
 fn remember_big_deals(seen: &mut HashSet<String>, deals: &[Deal], min_cut: u32) {
-    seen.extend(deals.iter().filter(|d| d.cut >= min_cut).map(|d| d.id.clone()));
-    for d in deals { if d.cut < min_cut.saturating_sub(15) { seen.remove(&d.id); } }
+    // CheapShark can list the same dealID twice with different cuts: keep the deeper one,
+    // or the shallower copy would drop the id and the next poll would notify again.
+    let mut best: HashMap<&str, u32> = HashMap::new();
+    for d in deals { best.entry(d.id.as_str()).and_modify(|c| *c = (*c).max(d.cut)).or_insert(d.cut); }
+    for (id, cut) in &best {
+        if *cut >= min_cut { seen.insert((*id).to_string()); }
+        else if *cut < min_cut.saturating_sub(15) { seen.remove(*id); }
+    }
 }
 
 /// Bound the seen-sale history to the currently listed rows (a removed/bought wishlist game's
@@ -1744,7 +1811,7 @@ async fn open_deal_in_app(app: AppHandle, store: String, title: String, fallback
 fn window_minimize(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.minimize(); } }
 
 #[tauri::command]
-fn window_close(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
+fn window_close(app: AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.close(); } }
 
 #[tauri::command]
 fn get_autostart() -> bool { autostart::get() }
@@ -1798,14 +1865,20 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn wishlist_game_deals(app_id: String, name: String) -> Value {
+async fn wishlist_game_deals(app_id: String, name: String) -> Result<Value, String> {
     let ids = [app_id.clone()];
     let (steam, cheapest) = tokio::join!(steam_items(&ids), cheapest_for_steam_app(&app_id));
+    let steam_error = steam.as_ref().err().cloned();
     let steam = steam.ok().and_then(|m| m.get(&app_id).and_then(|x| x.price.clone())).map(|p| json!({
         "onSale": p.discount > 0, "discount": p.discount, "final": p.fin, "initial": p.initial, "formatted": p.formatted,
         "currency": p.currency,
     }));
-    json!({ "appId": app_id, "gameName": name, "steam": steam, "cheapest": cheapest.ok().flatten(), "checkedAt": now_ms() })
+    let cheapest_error = cheapest.as_ref().err().cloned();
+    let cheapest = cheapest.ok().flatten();
+    Ok(json!({
+        "appId": app_id, "gameName": name, "steam": steam, "steamError": steam_error,
+        "cheapest": cheapest, "cheapestError": cheapest_error, "checkedAt": now_ms()
+    }))
 }
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
@@ -1863,7 +1936,14 @@ fn main() {
         .setup(|app| {
             let path = app.path().config_dir()?.join("dealdrop").join("config.json");
             let loaded = load_db(&path);
+            let reset = loaded.is_ok() && !path.exists()
+                && (path.with_extension("bad.json").exists() || path.with_extension("bad2.json").exists());
             app.manage(AppState::from_config(path, loaded));
+            if reset {
+                *app.state::<AppState>().config_reset.lock().unwrap() = Some(
+                    "config.json was unreadable and moved aside. Settings and sign-ins were reset.".into(),
+                );
+            }
             std::thread::spawn(autostart::refresh); // off the startup path: reads the autostart file
 
             // The main webview may only ever show the bundled UI. Anything else (a stray link,
@@ -1940,8 +2020,11 @@ fn main() {
         .on_window_event(|w, ev| {
             // Close button hides to tray; Quit lives in the tray menu
             if let (WindowEvent::CloseRequested { api, .. }, "main") = (ev, w.label()) {
-                api.prevent_close();
-                let _ = w.hide();
+                // Hide only when the tray can bring the window back; otherwise closing quits.
+                if w.app_handle().tray_by_id("main").is_some() {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1949,8 +2032,14 @@ fn main() {
             steam_login, gog_login, epic_login, logout, open_url, open_in_app, open_deal_in_app, launchers,
             window_minimize, window_close, wishlist_game_deals, get_autostart, set_autostart, check_update, install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DealDrop");
+        .build(tauri::generate_context!())
+        .expect("error while running DealDrop")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event { show_main(app); }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }
 
 #[cfg(windows)]
@@ -1959,32 +2048,52 @@ fn main() {
 fn windows_smoke_main_window_has_no_native_frame() -> tauri::Result<()> {
     // Close both windows even on assertion failure. WebView2 can hold files
     // briefly while its browser processes shut down.
-    struct TestApp { app: tauri::App, profile: PathBuf }
+    struct TestApp { app: Option<tauri::App>, profile: PathBuf }
     impl Drop for TestApp {
         fn drop(&mut self) {
-            for window in self.app.webview_windows().values() {
-                let _ = window.destroy();
+            if let Some(app) = self.app.as_mut() {
+                for window in app.webview_windows().values() {
+                    let _ = window.destroy();
+                }
+                // Give WebView2 a few turns to start shutting down. Never busy-loop.
+                for _ in 0..10 {
+                    #[allow(deprecated)]
+                    app.run_iteration(|_, _| {});
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            #[allow(deprecated)] // Drain the queued destroy events once, never busy-loop.
-            self.app.run_iteration(|_, _| {});
-            for _ in 0..20 {
+            // Browser processes can outlive the Tauri runtime and keep the profile locked.
+            drop(self.app.take());
+            wait_for_webview2_profile(&self.profile);
+            for _ in 0..25 {
                 match std::fs::remove_dir_all(&self.profile) {
                     Ok(()) => return,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
             if let Err(e) = std::fs::remove_dir_all(&self.profile) {
-                eprintln!("Couldn't remove test profile {}: {e}", self.profile.display());
+                let message = format!("Couldn't remove test profile {}: {e}", self.profile.display());
+                if std::thread::panicking() { eprintln!("{message}"); } else { panic!("{message}"); }
             }
         }
+    }
+    fn wait_for_webview2_profile(profile: &std::path::Path) {
+        let Some(marker) = profile.file_name().and_then(|n| n.to_str()) else { return };
+        // Pass the folder name in the environment so this PowerShell process does not
+        // match its own command line and wait out the whole 15 s.
+        let script = "$marker = $env:DEALDROP_WEBVIEW_PROFILE; $deadline = (Get-Date).AddSeconds(15); do { $busy = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($marker) }).Count; if ($busy -eq 0) { exit 0 }; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $deadline); exit 1";
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("DEALDROP_WEBVIEW_PROFILE", marker)
+            .status();
     }
     // No DealDrop setup, plugins, tray, accounts or store requests.
     let app = tauri::Builder::default().any_thread().build(tauri::generate_context!())?;
     let path = std::env::temp_dir().join(format!("dealdrop-webview-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir(&path)?;
-    let test = TestApp { app, profile: path };
-    let hidden = |label| main_window(&test.app, label, WebviewUrl::External("about:blank".parse().unwrap()))
+    let test = TestApp { app: Some(app), profile: path };
+    let hidden = |label| main_window(test.app.as_ref().expect("test app"), label, WebviewUrl::External("about:blank".parse().unwrap()))
         .visible(false).data_directory(test.profile.clone());
     let control = hidden("control").shadow(true).build()?;
     let main = hidden("main").build()?;
@@ -3493,6 +3602,12 @@ mod tests {
         assert!(!super::is_new_sale(Some("autumn"), "steam-sale"));
         assert!(!super::is_new_sale(Some("autumn"), "autumn"));
         assert!(super::is_new_sale(Some("autumn"), "winter"));
+        assert!(!super::is_new_sale(Some("winter"), "winter@2026-12-17")); // old config, same sale
+        assert!(super::is_new_sale(Some("winter@2025-12-18"), "winter@2026-12-17"));
+        let (last, _) = super::sale_key_after_poll(true, "winter", Some("winter@2025-12-18".into()), 0);
+        assert_eq!(last.as_deref(), Some("winter@2025-12-18"));
+        assert!(super::is_new_sale(last.as_deref(), "winter@2026-12-17"));
+        assert!(!super::is_new_sale(Some("winter@2026-12-17"), "winter@2026-12-17"));
     }
 
     #[test]

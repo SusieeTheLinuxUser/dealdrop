@@ -4,7 +4,7 @@ Thanks for wanting to help! DealDrop is free and open source — contributions o
 
 ## Getting started
 
-Requires Rust (stable), `webkit2gtk-4.1` + GTK dev packages on Linux, and `cargo install tauri-cli --version "^2"`.
+Requires Rust (stable), Git, `python3`, `webkit2gtk-4.1` + GTK dev packages on Linux, and `cargo install tauri-cli --version "^2"`.
 
 ```bash
 git clone https://github.com/SusieeTheLinuxUser/dealdrop

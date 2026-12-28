@@ -95,7 +95,7 @@ The Flatpak is allowed to talk to the host's Flatpak (`org.freedesktop.Flatpak`)
 
 ### Build from source
 
-Requires Rust, `webkit2gtk-4.1`/GTK dev packages (Linux only), and `cargo install tauri-cli --version "^2"`.
+Requires Rust, Git, `python3`, `webkit2gtk-4.1`/GTK dev packages (Linux only), and `cargo install tauri-cli --version "^2"`.
 
 ```bash
 git clone https://github.com/SusieeTheLinuxUser/dealdrop

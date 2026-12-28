@@ -40,7 +40,7 @@ vm.runInContext([
   between('const targetKey', '\nfunction wishlistTargetTag'),
   between('const nextIndex', '\n// Moves focus between'),
   between('const fmt$ =', '\n// CSP forbids inline onerror'),
-  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleMoment, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
+  'globalThis.helpers = { SALES, state, filteredSorted, storeKeyFor, escHtml, updateRefreshAge, mergeUiPrefs, dealShops, parseClaimed, claimKey, pruneClaimed, claimsChanged, toggleClaimed, claimedLast, normalizeTitle, hiddenTitle, searchRank, parseSeen, newIds, mergeSeen, wishlistKey, seenIds, salesSeenIds, dealsSeenIds, wishlistSeenIds, PAGE_SIZE, pageSlice, nextTheme, targetKey, targetPrice, targetHit, parseTarget, protonTier, protonText, protonTag, nextIndex, fmt$, salePriceDescription, dataSig, timeLeft, endsFirst, endDateLabel, startDateLabel, saleDateLabel, saleMoment, saleState, daysToSale, fmtChecked, gameStoreName, STORE_DOMAINS, urlOnStoreDomain, cardLauncherOpen, srcIcon, wishlistLowestTag, saleKey, updateAfterCheck, offeredUpdate, wishlistEmptyMessage, freeEmptyMessage, freeSourceFailed, BASE_THEMES, SALE_THEMES }',
 ].join('\n'), context)
 
 const h = context.helpers
@@ -125,6 +125,13 @@ assert.equal(JSON.stringify([...h.newIds(Object.values(salesNow).flat().map(d =>
 assert.equal(JSON.stringify(h.salesSeenIds(salesNow, new Set(['s1', 's2', 'g1', 'g2']), [])), '["s1","s2","g1","g2"]')
 // a Steam sale that arrived after the Steam tab was left (only GOG re-rendered) stays new
 assert.equal(JSON.stringify(h.salesSeenIds({ ...salesNow, steam: [...salesNow.steam, { id: 's9' }] }, new Set(['s1', 's2', 'g1', 'g2']), [])), '["s1","s2","g1","g2"]')
+const dealsNow = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }, { id: 'd', title: 'D' }]
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // search one, leave: others stay seen
+assert.equal(JSON.stringify([...h.newIds(dealsNow.map(d => d.id), h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd']))]), '[]')
+h.state.settings.hidden = ['a']
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['b'], ['a', 'b', 'c', 'd'])), '["a","b","c","d"]') // hidden A stays seen
+assert.equal(JSON.stringify(h.dealsSeenIds(dealsNow, ['a', 'b'], ['b'])), '["a","b"]') // viewed then hidden stays seen
+h.state.settings.hidden = []
 
 // Wishlist: only discounted games count, a new sale after full price is a new key, hidden titles never light the dot
 const wish = (id, discount, name = id) => ({ store: 'gog', id, name, priceInfo: discount == null ? null : { discount } })
@@ -591,7 +598,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   const calls = { save: 0, renderSettings: 0, loadData: 0, accounts: null }
   const ctx = vm.createContext({
     dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin, step: 3,
-    document: { createElement: element, removeEventListener () {} },
+    document: { createElement: element, removeEventListener () {}, getElementById: () => ({ querySelectorAll: () => [] }) },
     removeEventListener () {},
     window: {},
   })
@@ -603,7 +610,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
     between('const launcherOf ', '\nconst MOD_KEY'),
     between('function launcherPreference (', '\nfunction renderLauncherPrefs ('),
     'function fitDialog () {}',
-    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async key => { if (closeOnLogin) dialog = null; return loginImpl(key) } }',
+    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async key => { if (closeOnLogin) dialog = null; return loginImpl(key) }, launchers: async () => ({}) }',
     onbBetween('async function finish', '\n  function startTour'),
     onbBetween('const labels =', '\n  function start ()'),
   ].join('\n'), ctx)
@@ -622,8 +629,6 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   onbState.settings.launcherGog = 'lutris'
   assert.equal(gog().selected, 'auto')
   assert.equal(onbState.settings.launcherGog, 'lutris')
-  // Exercise the select itself even before the separate single-launcher visibility fix lands.
-  onbState.launchers.gog.options.push({ key: 'other', label: 'Test client' })
   ctx.render()
   const select = controls().find(c => c.tag === 'select')
   assert.equal(select.value, 'auto')
@@ -692,6 +697,18 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(onbState.settings.onboarded, true)
   assert.equal(onbState.onboardingOpen, false)
   assert.equal(errEl.textContent, '')
+}
+{
+  // Launcher discovery can stall after a successful save.
+  const { ctx, dialog, calls } = makeOnbCtx(async () => {}, async () => ({}))
+  let rejectDiscovery
+  ctx.window.api.launchers = () => new Promise((resolve, reject) => { rejectDiscovery = reject })
+  const finishing = ctx.finish()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(dialog.removed, true, 'launcher discovery must not block closing the guide')
+  rejectDiscovery(new Error('unavailable'))
+  await finishing
+  assert.equal(calls.loadData, 1, 'reload with cached launchers after discovery fails')
 }
 {
   // Finish pressed twice while the first save is still in flight saves once
@@ -1106,6 +1123,12 @@ h.state.redrawPending = false
   assert.equal(renders, 1, 'no other editor open: the list re-renders to show the new target tag')
   assert.equal(ctx.state.redrawPending, false)
   assert.equal(ctx.state.settings.priceTargets['steam:1'], 7)
+  const main = mkEl()
+  ctx.document.getElementById = () => ({ querySelector: sel => sel === '[data-game-key="steam:1"]' ? main : null })
+  const foreign = ctx.makeTargetEditor({ ...w, priceInfo: { currency: 'EUR' } }, mkBtn())
+  foreign.parentElement = { classList: { remove () {} } }
+  foreign.children.find(el => el.textContent === 'Clear').handlers.click[0]()
+  assert.equal(main.focused, true, 'clearing a non-USD target returns focus to the game')
 }
 
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')

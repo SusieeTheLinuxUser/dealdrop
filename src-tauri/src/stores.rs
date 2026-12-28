@@ -64,6 +64,7 @@ pub async fn sign_in_window(
     let mut b = WebviewWindowBuilder::new(app, label, WebviewUrl::External(start.parse().map_err(|e: url::ParseError| e.to_string())?))
         .title(title)
         .inner_size(820.0, 660.0)
+        .incognito(true)
         // No address bar, so the title shows which site the page is on (a link off the sign-in is visible)
         .on_page_load(move |w, p| { let _ = w.set_title(&format!("{base} · {}", p.url().host_str().unwrap_or(""))); })
         .on_navigation(move |u| {
@@ -415,12 +416,14 @@ pub async fn epic_sales() -> R<Vec<Deal>> {
         "country": "US", "allowCountries": "US", "locale": "en-US", "onSale": true, "count": 60, "start": 0,
         "sortBy": "currentPrice", "sortDir": "DESC", "category": "games/edition/base|bundles/games|editors",
     })).await?;
-    Ok(parse_epic_sales(&v))
+    parse_epic_sales(&v)
 }
 
 /// Discounted, non-free offers, biggest cut first.
-fn parse_epic_sales(v: &Value) -> Vec<Deal> {
-    let mut deals: Vec<Deal> = v["data"]["Catalog"]["searchStore"]["elements"].as_array().into_iter().flatten()
+fn parse_epic_sales(v: &Value) -> R<Vec<Deal>> {
+    let elements = v["data"]["Catalog"]["searchStore"]["elements"].as_array()
+        .ok_or("Epic sales reply has no elements list")?;
+    let mut deals: Vec<Deal> = elements.iter()
         .filter_map(|o| {
             let p = epic_price(o)?;
             if p.discount == 0 || p.fin == 0.0 { return None; } // free promos live on the Free page
@@ -435,7 +438,7 @@ fn parse_epic_sales(v: &Value) -> Vec<Deal> {
             })
         }).collect();
     deals.sort_by_key(|d| std::cmp::Reverse(d.cut));
-    deals
+    Ok(deals)
 }
 
 /// Find an Epic product by exact title only when a user opens a CheapShark deal.
@@ -677,7 +680,7 @@ mod unit {
             {"title": "No Price", "id": "np"},
             {"title": "Yen", "id": "yen", "price": {"totalPrice": {"discountPrice": 750, "originalPrice": 1500, "currencyInfo": {"decimals": 0}}}}
         ]}}}});
-        let d = super::parse_epic_sales(&v);
+        let d = super::parse_epic_sales(&v).unwrap();
         assert_eq!(d.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["epic-big", "epic-yen", "epic-small"]);
         assert_eq!((d[0].cut, d[0].price, d[0].regular), (75, 5.0, 20.0));
         assert_eq!(d[0].shop, "Epic");
@@ -687,7 +690,7 @@ mod unit {
         assert_eq!((d[1].price, d[1].regular), (750.0, 1500.0));
         assert_eq!(d[1].url, "https://store.epicgames.com/en-US/browse");
         assert!(d[1].image.is_none());
-        assert!(super::parse_epic_sales(&json!({"data": null})).is_empty());
+        assert!(super::parse_epic_sales(&json!({"data": null})).is_err());
     }
 
     const ACCESS: &str = "acc-3f9a1c7e5b2d4a6f";
@@ -857,7 +860,9 @@ mod unit {
             "price": {"totalPrice": {"discountPrice": 500, "originalPrice": 1000, "currencyInfo": {"decimals": 2}, "fmtPrice": {"discountPrice": "$5.00"}}}});
         let sales = json!({"data": {"Catalog": {"searchStore": {"elements": [offer.clone()]}}}});
         for m in mutations(&sales) {
-            for d in super::parse_epic_sales(&m) { assert!(d.price.is_finite() && d.price >= 0.0 && d.regular >= 0.0 && d.cut <= 100 && !d.title.is_empty(), "{m}"); }
+            if let Ok(deals) = super::parse_epic_sales(&m) {
+                for d in deals { assert!(d.price.is_finite() && d.price >= 0.0 && d.regular >= 0.0 && d.cut <= 100 && !d.title.is_empty(), "{m}"); }
+            }
             super::parse_epic_product(&m["data"]["Catalog"]["searchStore"]["elements"], "G");
         }
         let wishlist = json!({"data": {"Wishlist": {"wishlistItems": {"elements": [{"offerId": "o1", "offer": offer}]}}}});
@@ -867,5 +872,6 @@ mod unit {
         }
         for m in mutations(&json!({"username": "u", "country": "DE", "selectedCurrency": {"code": "EUR"}, "avatar": "https://images.gog.com/a"})) { super::parse_gog_user(&m); }
         assert_eq!(super::expires_at(&json!({"expires_in": u64::MAX}), u64::MAX), u64::MAX);
+        assert!(super::parse_epic_sales(&json!({})).is_err());
     }
 }

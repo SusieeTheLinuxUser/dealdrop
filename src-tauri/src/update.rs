@@ -43,8 +43,51 @@ pub fn use_host_dirs() {}
 /// `--user` unless this copy was installed system-wide (`app-path=` outside `~/.local/share/flatpak`).
 #[cfg(any(target_os = "linux", test))]
 fn installation(info: &str) -> &'static str {
-    let user = info.lines().find_map(|l| l.strip_prefix("app-path=")).is_some_and(|p| p.contains("/.local/share/flatpak/"));
-    if user { "--user" } else { "--system" }
+    installation_in(info, std::env::var("HOME").ok().as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn installation_in(info: &str, home: Option<&str>) -> &'static str {
+    let path = info.lines().find_map(|l| l.strip_prefix("app-path=")).map(str::trim).unwrap_or("");
+    if path.is_empty() || path.starts_with("/var/lib/flatpak/") { return "--system"; }
+    if path.contains("/.local/share/flatpak/") { return "--user"; }
+    // Custom path: user only when it sits under this account's home. /opt/flatpak stays system.
+    if home.is_some_and(|h| !h.is_empty() && path.starts_with(h)) { "--user" } else { "--system" }
+}
+
+/// `flatpak-spawn --host` uses the helper's environment, so a custom `FLATPAK_USER_DIR` must be passed through.
+#[cfg(any(target_os = "linux", test))]
+fn host_flatpak() -> std::process::Command {
+    let mut cmd = std::process::Command::new("flatpak-spawn");
+    cmd.arg("--host");
+    if let Ok(dir) = std::env::var("FLATPAK_USER_DIR") {
+        if !dir.is_empty() { cmd.arg(format!("--env=FLATPAK_USER_DIR={dir}")); }
+    }
+    cmd
+}
+
+/// Ask the host which default installation owns this copy. Path guesses miss a user install on `/mnt`.
+#[cfg(target_os = "linux")]
+fn installation_flag(info: &str) -> String {
+    let path = info.lines().find_map(|l| l.strip_prefix("app-path=")).map(str::trim).unwrap_or("");
+    if !path.is_empty() {
+        for flag in ["--user", "--system"] {
+            let mut cmd = std::process::Command::new("timeout");
+            cmd.args(["-k", "1", "5"]);
+            let host = host_flatpak();
+            cmd.arg(host.get_program()).args(host.get_args());
+            let out = cmd.args(["flatpak", "info", flag, "--show-location", APP_ID])
+                .output().ok().filter(|o| o.status.success());
+            let Some(out) = out else { continue };
+            let loc = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !loc.is_empty() && (path == loc || path.starts_with(&format!("{loc}/"))) {
+                return flag.into();
+            }
+        }
+        // Host lookup missed: a path outside the default system tree is a user install.
+        if !path.starts_with("/var/lib/flatpak/") { return "--user".into(); }
+    }
+    installation(info).into()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -55,8 +98,7 @@ fn instance_id(info: &str) -> Option<&str> {
 /// The host command that installs `bundle` over this copy (`installation` is `--user`/`--system`).
 #[cfg(any(target_os = "linux", test))]
 fn install_command(installation: &str, bundle: &std::path::Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("flatpak-spawn");
-    cmd.arg("--host");
+    let mut cmd = host_flatpak();
     // A system-wide install needs the password, but `-y` stops polkit asking, and without `-y`
     // flatpak answers its own "Proceed?" with no when there's no terminal. pkexec asks first.
     if installation == "--system" { cmd.arg("pkexec"); }
@@ -70,8 +112,8 @@ fn install_command(installation: &str, bundle: &std::path::Path) -> std::process
 fn restart_command(id: &str) -> std::process::Command {
     use std::process::Stdio;
     const SCRIPT: &str = r#"(i=0; while flatpak ps --columns=instance | grep -qx "$1"; do [ $i -ge 300 ] && exit 1; sleep 0.2; i=$((i+1)); done; exec flatpak run "$2") >/dev/null 2>&1 &"#;
-    let mut cmd = std::process::Command::new("flatpak-spawn");
-    cmd.args(["--host", "sh", "-c", SCRIPT, "sh", id, APP_ID])
+    let mut cmd = host_flatpak();
+    cmd.args(["sh", "-c", SCRIPT, "sh", id, APP_ID])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd
 }
@@ -84,7 +126,10 @@ const REPO_REMOTE: &str = "dealdrop";
 #[cfg(any(target_os = "linux", test))]
 fn origin_command(installation: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("timeout");
-    cmd.args(["-k", "1", "5", "flatpak-spawn", "--host", "flatpak", "info", installation, "--show-origin", APP_ID]);
+    cmd.args(["-k", "1", "5"]);
+    let host = host_flatpak();
+    cmd.arg(host.get_program()).args(host.get_args());
+    cmd.args(["flatpak", "info", installation, "--show-origin", APP_ID]);
     cmd
 }
 
@@ -99,7 +144,7 @@ fn is_repo_origin(origin: Option<&str>) -> bool { origin.is_some_and(|o| o.trim(
 #[cfg(target_os = "linux")]
 pub fn from_repo() -> bool {
     let Some(info) = info() else { return false };
-    let out = origin_command(installation(&info)).output().ok().filter(|o| o.status.success());
+    let out = origin_command(&installation_flag(&info)).output().ok().filter(|o| o.status.success());
     is_repo_origin(out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).as_deref())
 }
 
@@ -117,7 +162,7 @@ pub fn install(bundle: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&file); // a half-written bundle
         format!("Couldn't save the update to {}: {e}", file.display())
     })?;
-    let out = install_command(installation(&info), &file).output()
+    let out = install_command(&installation_flag(&info), &file).output()
         .map_err(|e| format!("Couldn't start Flatpak: {e}"));
     let _ = std::fs::remove_file(&file);
     let out = out?;
@@ -165,6 +210,12 @@ mod tests {
         // The [Instance] section coming after other sections, with a system app-path
         let later = "[Application]\nname=com.dealdrop.desktop\n\n[Context]\nfilesystems=host\n\n[Instance]\ninstance-id=late\napp-path=/var/lib/flatpak/app/com.dealdrop.desktop/files\n";
         assert_eq!(installation(later), "--system");
+        let custom_user = "[Instance]\napp-path=/home/me/flatpaks/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_user, Some("/home/me")), "--user");
+        let custom_system = "[Instance]\napp-path=/opt/flatpak/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_system, Some("/home/me")), "--system");
+        let custom_mnt = "[Instance]\napp-path=/mnt/games/flatpak/app/com.dealdrop.desktop/files\n";
+        assert_eq!(installation_in(custom_mnt, Some("/home/me")), "--system"); // host lookup decides at runtime
         assert_eq!(instance_id(later), Some("late"));
         // Only a value that trims to empty is no id
         assert_eq!(instance_id("[Instance]\ninstance-id=   \n"), None);
@@ -175,13 +226,14 @@ mod tests {
         // A bundle path with spaces stays one argument after --bundle
         let args: Vec<_> = install_command("--user", std::path::Path::new("/cache/My Updates/dealdrop-update.flatpak"))
             .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[1..], ["flatpak", "install", "--user", "-y", "--reinstall", "--bundle", "/cache/My Updates/dealdrop-update.flatpak"]);
+        assert_eq!(host_args(&args), ["flatpak", "install", "--user", "-y", "--reinstall", "--bundle", "/cache/My Updates/dealdrop-update.flatpak"]);
         // The instance id travels as $1, never spliced into the script text
         let cmd = restart_command("0cf9 weird -id");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[..3], &["--host", "sh", "-c"]);
-        assert!(!args[3].contains("0cf9"), "the id must not be inside the script: {}", args[3]);
-        assert_eq!(&args[4..], &["sh", "0cf9 weird -id", APP_ID]);
+        let rest = host_args(&args);
+        assert_eq!(&rest[..2], &["sh", "-c"]);
+        assert!(!rest[2].contains("0cf9"), "the id must not be inside the script: {}", rest[2]);
+        assert_eq!(&rest[3..], &["sh", "0cf9 weird -id", APP_ID]);
     }
 
     #[test]
@@ -210,9 +262,11 @@ mod tests {
             cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let install = |flag: &'static str| ["flatpak", "install", flag, "-y", "--reinstall", "--bundle", "/cache/dealdrop-update.flatpak"];
-        assert_eq!(args("--user")[1..], install("--user"));
-        assert_eq!(args("--system")[1..=1], ["pkexec"]);
-        assert_eq!(args("--system")[2..], install("--system"));
+        assert_eq!(host_args(&args("--user")), install("--user"));
+        let system = args("--system");
+        let rest = host_args(&system);
+        assert_eq!(rest[0], "pkexec");
+        assert_eq!(rest[1..], install("--system"));
     }
 
     #[test]
@@ -229,7 +283,8 @@ mod tests {
         let cmd = origin_command("--user");
         assert_eq!(cmd.get_program(), "timeout");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[3..], ["flatpak-spawn", "--host", "flatpak", "info", "--user", "--show-origin", APP_ID]);
+        assert_eq!(args[3], "flatpak-spawn");
+        assert_eq!(host_args(&args[4..]), ["flatpak", "info", "--user", "--show-origin", APP_ID]);
     }
 
     #[test]
@@ -237,9 +292,22 @@ mod tests {
         let cmd = restart_command("1234567");
         assert_eq!(cmd.get_program(), "flatpak-spawn");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[..3], &["--host", "sh", "-c"]);
-        let script = &args[3];
+        let rest = host_args(&args);
+        assert_eq!(&rest[..2], &["sh", "-c"]);
+        let script = &rest[2];
         assert!(script.contains("flatpak ps") && script.contains("flatpak run"), "{script}");
-        assert_eq!(&args[4..], &["sh", "1234567", APP_ID]); // $1 = instance to wait for, $2 = the app
+        assert_eq!(&rest[3..], &["sh", "1234567", APP_ID]); // $1 = instance to wait for, $2 = the app
+    }
+
+    fn host_args(args: &[String]) -> &[String] {
+        assert_eq!(args.first().map(String::as_str), Some("--host"));
+        if args.get(1).is_some_and(|a| a.starts_with("--env=FLATPAK_USER_DIR=")) { &args[2..] } else { &args[1..] }
+    }
+
+    #[test]
+    fn restart_command_forwards_the_same_host_env_as_other_flatpak_calls() {
+        let host: Vec<_> = host_flatpak().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let restart: Vec<_> = restart_command("1").get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&restart[..host.len()], host.as_slice());
     }
 }
