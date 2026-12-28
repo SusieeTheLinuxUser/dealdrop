@@ -16,7 +16,7 @@ const nextSale = app.match(/const next = (SALES\.find\(s => saleState\(s, now\) 
 const liveLabel = app.match(/const isLive = (.+)/)?.[1]
 assert(sales && nextSale && liveLabel, 'Could not find the sale data, the next-sale or the live-label expression')
 const label = { textContent: '', setAttribute () {}, removeAttribute () {} }
-const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null }, URL })
+const context = vm.createContext({ document: { getElementById: id => id.startsWith('page-') ? { querySelectorAll: () => [] } : label, querySelector: () => null }, URL })
 vm.runInContext([
   sales,
   between('const DEFAULT_SETTINGS = {', '\nconst UI_PREFS_KEY'),
@@ -733,6 +733,31 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(calls.loadData, 1, 'reload with cached launchers after discovery fails')
 }
 {
+  // Finish, Refresh all and a Settings click can all have launcher requests in flight.
+  const { ctx, onbState } = makeOnbCtx(async () => {})
+  const pending = []
+  ctx.window.api.launchers = () => new Promise(resolve => pending.push(resolve))
+  ctx.window.api.checkNow = async () => ({})
+  ctx.document.getElementById = id => id.startsWith('page-') ? { querySelectorAll: () => [] } : null
+  ctx.applyData = ctx.announceStatus = () => {}
+  vm.runInContext(between('async function loadData (', '\n// Red box'), ctx)
+  const finishing = ctx.finish()
+  await new Promise(resolve => setImmediate(resolve))
+  const forced = ctx.loadData(true)
+  const settings = ctx.refreshLauncherPrefs()
+  assert.equal(pending.length, 3)
+  const browser = { gog: { chosen: null } }
+  const galaxy = { gog: { chosen: { key: 'native', label: 'GOG Galaxy' } } }
+  pending[2](browser)
+  await settings
+  pending[1](galaxy)
+  await forced
+  assert.equal(onbState.launchers, browser, 'an older forced refresh must not undo Settings')
+  pending[0](galaxy)
+  await finishing
+  assert.equal(onbState.launchers, browser, 'an older guide refresh must not undo Settings')
+}
+{
   // Finish pressed twice while the first save is still in flight saves once
   let release
   const { ctx, dialog, calls } = makeOnbCtx(() => new Promise(r => { release = r }), () => Promise.resolve({}))
@@ -964,7 +989,8 @@ h.state.redrawPending = false
     checkNow: async () => { calls.push('check'); return {} },
   } }
   for (const n of ['announceStatus', 'applyData', 'renderErrors', 'navigate', 'renderWishlist', 'renderFreeGames']) context[n] = () => {}
-  vm.runInContext(between('async function loadData (', '\n// Red box') + '\nglobalThis.loadData = loadData', context)
+  vm.runInContext(between('let launcherRequest =', '\nfunction renderLauncherPrefs (') + '\n' +
+    between('async function loadData (', '\n// Red box') + '\nglobalThis.loadData = loadData', context)
   assert.equal(h.state.refreshing, false)
   const first = context.loadData()
   assert.equal(h.state.refreshing, true)

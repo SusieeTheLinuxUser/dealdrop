@@ -1827,8 +1827,14 @@ function bindLauncherButton (webBtn, store, makeButton) {
   update()
 }
 
-async function refreshLauncherPrefs () {
-  state.launchers = await window.api.launchers().catch(() => state.launchers)
+// Discovery reads the preference before probing the OS. A newer request supersedes it.
+let launcherRequest = 0
+async function refreshLauncherPrefs ({ redraw = true } = {}) {
+  const request = ++launcherRequest
+  const launchers = await window.api.launchers().catch(() => state.launchers)
+  if (request !== launcherRequest) return
+  state.launchers = launchers
+  if (!redraw) return
   if (state.page === 'settings') renderLauncherPrefs()
   else if (!deferRedraw()) {
     const page = document.getElementById(`page-${state.page}`)
@@ -2188,7 +2194,7 @@ async function loadData (force = false) {
   buttons.forEach(([btn]) => { if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true') } })
   buttons.forEach(([btn]) => { if (btn) btn.textContent = 'Refreshing…' })
   try {
-    if (force) state.launchers = await window.api.launchers().catch(() => state.launchers)
+    if (force) await refreshLauncherPrefs()
     state.fetchError = null
     applyData(await (force ? window.api.checkNow() : window.api.fetchData()))
     if (force) announceStatus('Updated')
@@ -2470,7 +2476,7 @@ async function init () {
   // a failed read keeps the defaults (no welcome tour for an unknown user): the app should still draw and poll
   Object.assign(state.settings, await window.api.getSettings().catch(e => (console.error('[getSettings]', e), { onboarded: true })))
   applyTheme()
-  state.launchers = await window.api.launchers().catch(() => state.launchers)
+  await refreshLauncherPrefs({ redraw: false })
   setAccounts(await window.api.getAccounts().catch(e => (console.error('[getAccounts]', e), null)))
 
   // Listen for background push updates from main process
