@@ -707,8 +707,12 @@ function makeCardActions (store, url, id, title, type) {
   const wrap     = document.createElement('div')
   wrap.className = 'card-actions'
   const open = cardLauncherOpen(store, url, id, title, type)
-  const ch = open ? launcherOf(open.key) : null
-  if (ch) {
+  const webBtn = document.createElement('button')
+  webBtn.type = 'button'; webBtn.className = 'card-btn'; webBtn.title = 'Open in browser'; webBtn.textContent = '🌐 Browser'
+  webBtn.setAttribute('aria-label', `Open ${title} in your browser`)
+  webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(url) })
+  wrap.append(webBtn)
+  if (open) bindLauncherButton(webBtn, open.key, ch => {
     const appBtn = document.createElement('button')
     appBtn.type = 'button'; appBtn.className = 'card-btn steam-btn'; appBtn.title = `Open in ${ch.label}`; appBtn.textContent = ch.label
     appBtn.setAttribute('aria-label', `Open ${title} in ${ch.label}`)
@@ -717,13 +721,8 @@ function makeCardActions (store, url, id, title, type) {
       if (open.cmd === 'openSteam') return openSteam(open.args[0])
       window.api[open.cmd](...open.args)
     })
-    wrap.append(appBtn)
-  }
-  const webBtn = document.createElement('button')
-  webBtn.type = 'button'; webBtn.className = 'card-btn'; webBtn.title = 'Open in browser'; webBtn.textContent = '🌐 Browser'
-  webBtn.setAttribute('aria-label', `Open ${title} in your browser`)
-  webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(url) })
-  wrap.append(webBtn)
+    return appBtn
+  })
   return wrap
 }
 
@@ -1110,19 +1109,18 @@ function makeWishlistRow (w, isNew = false) {
 function makeIconBtns (w) {
   const wrap     = document.createElement('div')
   wrap.className = 'wishlist-actions'
-  const ch = launcherOf(w.store)
   const storeName = gameStoreName(w.store)
-  if (ch) {
-    const appBtn = tmpl(`<button class="icon-btn" title="Open in launcher">${LOGO_PATH[w.store] ? logo(w.store) : escHtml(ch.label[0])}</button>`)
-    appBtn.title = `Open in ${ch.label}`
-    appBtn.setAttribute('aria-label', `Open ${w.name} in ${ch.label}`)
-    appBtn.addEventListener('click', e => { e.stopPropagation(); window.api.openInApp(w.store, w.url, w.id) })
-    wrap.append(appBtn)
-  }
   const webBtn = tmpl(`<button class="icon-btn" title="${w.cheapest ? `Open cheapest offer (${escHtml(w.cheapest.store)})` : 'Open in browser'}">${w.cheapest ? ARROW_DOWN : '↗'}</button>`)
   webBtn.setAttribute('aria-label', `Open ${w.name} at ${w.cheapest?.store || storeName} in browser`)
   webBtn.addEventListener('click', e => { e.stopPropagation(); openBrowser(bestUrl(w)) })
   wrap.append(webBtn)
+  bindLauncherButton(webBtn, w.store, ch => {
+    const appBtn = tmpl(`<button class="icon-btn" title="Open in launcher">${LOGO_PATH[w.store] ? logo(w.store) : escHtml(ch.label[0])}</button>`)
+    appBtn.title = `Open in ${ch.label}`
+    appBtn.setAttribute('aria-label', `Open ${w.name} in ${ch.label}`)
+    appBtn.addEventListener('click', e => { e.stopPropagation(); window.api.openInApp(w.store, w.url, w.id) })
+    return appBtn
+  })
   return wrap
 }
 
@@ -1636,7 +1634,7 @@ const NOTIFICATION_TOGGLES = [
   { key: 'notifyWishlistSale', label: 'Wishlist game on sale', sub: 'Steam, GOG & Epic wishlist games', threshold: 'wishlistMinCut', cuts: [10, 20, 30, 50, 75] },
   { key: 'notifyBigDeal', label: 'Big deal', sub: 'Hot deals list (CheapShark)', threshold: 'bigDealMinCut', cuts: [50, 60, 75, 85, 90] },
 ]
-window.dealDropOnboarding = { state, baseThemes: BASE_THEMES, lookToggles: LOOK_TOGGLES, notificationToggles: NOTIFICATION_TOGGLES, applyTheme, setAccounts, loadData, renderSettings, closeShortcutsDialog }
+window.dealDropOnboarding = { state, baseThemes: BASE_THEMES, lookToggles: LOOK_TOGGLES, notificationToggles: NOTIFICATION_TOGGLES, applyTheme, setAccounts, loadData, renderSettings, closeShortcutsDialog, launcherPreference, refreshLauncherPrefs }
 
 // A sale starting switches to its theme once. If the user picks something else, lastSaleTheme
 // stays set, so a restart doesn't switch back. When the sale ends its theme is dropped.
@@ -1804,6 +1802,46 @@ async function renderAutostart () {
 }
 
 // "Open GOG/Epic games in": Auto prefers the store's own client.
+function launcherPreference (store, key) {
+  const detected = state.launchers[store]?.options ?? []
+  const choices = [{ key: 'auto', label: 'Auto' }, ...detected, { key: 'browser', label: 'Browser' }]
+  // An unavailable saved launcher falls back to Auto. Only a user action changes the saved key.
+  const selected = choices.some(c => c.key === state.settings[key]) ? state.settings[key] : 'auto'
+  return { detected, choices, selected }
+}
+
+// A launcher probe can finish after the user has focused a game. Change only its app button.
+const launcherUpdates = new WeakMap()
+function bindLauncherButton (webBtn, store, makeButton) {
+  let button, key
+  const update = () => {
+    const chosen = launcherOf(store)
+    if (key === chosen?.key) return
+    key = chosen?.key
+    if (button && document.activeElement === button) webBtn.focus({ preventScroll: true })
+    button?.remove()
+    button = chosen && makeButton(chosen)
+    if (button) webBtn.before(button)
+  }
+  launcherUpdates.set(webBtn.parentElement, update)
+  update()
+}
+
+// Discovery reads the preference before probing the OS. A newer request supersedes it.
+let launcherRequest = 0
+async function refreshLauncherPrefs ({ redraw = true } = {}) {
+  const request = ++launcherRequest
+  const launchers = await window.api.launchers().catch(() => state.launchers)
+  if (request !== launcherRequest) return
+  state.launchers = launchers
+  if (!redraw) return
+  if (state.page === 'settings') renderLauncherPrefs()
+  else if (!deferRedraw()) {
+    const page = document.getElementById(`page-${state.page}`)
+    page.querySelectorAll('.card-actions, .wishlist-actions').forEach(row => launcherUpdates.get(row)?.())
+  }
+}
+
 function renderLauncherPrefs () {
   const con = document.getElementById('launcher-prefs')
   const focused = con.contains(document.activeElement) && document.activeElement.dataset.pref
@@ -1815,24 +1853,22 @@ function renderLauncherPrefs () {
     const copy = document.createElement('div')
     const label = document.createElement('div'); label.className = 'setting-label'; label.textContent = `Open ${shortName} games in`
     const sub = document.createElement('div'); sub.className = 'setting-sub'
-    const detected = state.launchers[store]?.options ?? []
+    const { detected, choices, selected } = launcherPreference(store, key)
     sub.textContent = detected.length ? 'Detected: ' + detected.map(o => o.label).join(', ') : 'No launcher detected — opens in the browser'
     copy.append(label, sub)
     const grid = document.createElement('div'); grid.className = 'theme-grid launcher-pref-grid'
     grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', label.textContent)
     row.append(copy, grid)
-    const choices = [{ key: 'auto', label: 'Auto' }, ...(state.launchers[store]?.options ?? []), { key: 'browser', label: 'Browser' }]
     choices.forEach(c => {
       const b = document.createElement('button')
-      b.className = 'theme-chip' + (state.settings[key] === c.key ? ' active' : '')
+      b.className = 'theme-chip' + (selected === c.key ? ' active' : '')
       b.textContent = c.label
       b.dataset.pref = `${store}:${c.key}`
-      b.setAttribute('aria-pressed', String(state.settings[key] === c.key))
+      b.setAttribute('aria-pressed', String(selected === c.key))
       b.addEventListener('click', async () => {
         state.settings[key] = c.key
         await persistSettings(state.settings)
-        state.launchers = await window.api.launchers().catch(() => state.launchers)
-        renderLauncherPrefs()
+        await refreshLauncherPrefs()
       })
       grid.appendChild(b)
     })
@@ -2158,7 +2194,7 @@ async function loadData (force = false) {
   buttons.forEach(([btn]) => { if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true') } })
   buttons.forEach(([btn]) => { if (btn) btn.textContent = 'Refreshing…' })
   try {
-    if (force) state.launchers = await window.api.launchers().catch(() => state.launchers)
+    if (force) await refreshLauncherPrefs()
     state.fetchError = null
     applyData(await (force ? window.api.checkNow() : window.api.fetchData()))
     if (force) announceStatus('Updated')
@@ -2440,7 +2476,7 @@ async function init () {
   // a failed read keeps the defaults (no welcome tour for an unknown user): the app should still draw and poll
   Object.assign(state.settings, await window.api.getSettings().catch(e => (console.error('[getSettings]', e), { onboarded: true })))
   applyTheme()
-  state.launchers = await window.api.launchers().catch(() => state.launchers)
+  await refreshLauncherPrefs({ redraw: false })
   setAccounts(await window.api.getAccounts().catch(e => (console.error('[getAccounts]', e), null)))
 
   // Listen for background push updates from main process

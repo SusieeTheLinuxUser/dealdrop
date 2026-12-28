@@ -16,7 +16,7 @@ const nextSale = app.match(/const next = (SALES\.find\(s => saleState\(s, now\) 
 const liveLabel = app.match(/const isLive = (.+)/)?.[1]
 assert(sales && nextSale && liveLabel, 'Could not find the sale data, the next-sale or the live-label expression')
 const label = { textContent: '', setAttribute () {}, removeAttribute () {} }
-const context = vm.createContext({ document: { getElementById: () => label, querySelector: () => null }, URL })
+const context = vm.createContext({ document: { getElementById: id => id.startsWith('page-') ? { querySelectorAll: () => [] } : label, querySelector: () => null }, URL })
 vm.runInContext([
   sales,
   between('const DEFAULT_SETTINGS = {', '\nconst UI_PREFS_KEY'),
@@ -569,33 +569,93 @@ const onbBetween = (start, end) => {
   return onboardingJs.slice(from, to).trim()
 }
 function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
+  // Only the elements used by the Stores step. Replacing children detaches old buttons.
+  const element = tag => ({
+    tag, children: [], dataset: {}, setAttribute () {},
+    appendChild (child) { child.parentElement = this; this.children.push(child) },
+    replaceChildren () { this.children = [] },
+    addEventListener (event, fn) { this[event] = () => fn({ currentTarget: this }) },
+    contains (el) { return this === el || this.children.some(c => c.contains(el)) },
+  })
+  const body = element('div')
+  const controls = () => body.children.flatMap(row => row.children)
   const errEl = { textContent: '' }
   const inner = { classList: { remove () {} }, removeAttribute () {} }
   const dialog = {
     removed: false,
+    contains: el => body.contains(el),
     remove () { this.removed = true },
     classList: { remove () {} },
-    querySelector: sel => sel === '.onboarding-error' ? errEl : sel === '.onboarding-dialog' ? inner : null,
+    querySelector: sel => {
+      if (sel === '.onboarding-error') return errEl
+      if (sel === '.onboarding-dialog') return inner
+      if (sel === '.onboarding-content') return body
+      if (sel.startsWith('[data-focus-key=')) return controls().find(c => sel === `[data-focus-key="${c.dataset.focusKey}"]`)
+      return sel.startsWith('.onboarding-') ? element('div') : null
+    },
   }
-  const onbState = { settings: { onboarded: false }, onboardingOpen: true, page: 'free' }
-  const calls = { save: 0, render: 0, renderSettings: 0, loadData: 0, accounts: null }
+  const onbState = { settings: { onboarded: false }, accounts: {}, launchers: {}, onboardingOpen: true, page: 'free' }
+  const calls = { save: 0, renderSettings: 0, loadData: 0, accounts: null }
   const ctx = vm.createContext({
-    dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin,
-    btn: { disabled: false, textContent: '' },
-    document: { removeEventListener () {} },
+    dialog, onbState, calls, errEl, saveImpl, loginImpl, closeOnLogin, step: 3,
+    document: { createElement: element, removeEventListener () {}, getElementById: () => ({ querySelectorAll: () => [] }) },
     removeEventListener () {},
     window: {},
   })
   vm.runInContext([
-    'var dialog = globalThis.dialog, returnFocus = null, saving = false, tourOverlay = null, saveFailed = false',
-    'const api = () => ({ state: onbState, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
-    'function render () { calls.render++ }',
+    'var dialog = globalThis.dialog, returnFocus = null, saving = false, tourOverlay = null, saveFailed = false, launchersChanged = false',
+    'let lastAnnouncedStep = 3',
+    'const api = () => ({ state: onbState, launcherPreference, refreshLauncherPrefs, renderSettings: () => { calls.renderSettings++ }, setAccounts: a => { onbState.accounts = calls.accounts = a }, loadData: async () => { calls.loadData++ } })',
+    'const state = onbState, deferRedraw = () => false, navigate = page => { calls.page = page }',
+    between('const launcherOf ', '\nconst MOD_KEY'),
+    between('function launcherPreference (', '\nfunction renderLauncherPrefs ('),
     'function fitDialog () {}',
-    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async () => { if (closeOnLogin) dialog = null; return loginImpl() }, launchers: async () => ({}) }',
-    onbBetween('async function finish', '\n  function render'),
-    onbBetween('async function onboardingSignIn', '\n  function start ()'),
+    'window.api = { saveSettings: s => { calls.save++; return saveImpl(s) }, login: async key => { if (closeOnLogin) dialog = null; return loginImpl(key) }, launchers: async () => ({}) }',
+    onbBetween('async function finish', '\n  function startTour'),
+    onbBetween('const labels =', '\n  function start ()'),
   ].join('\n'), ctx)
-  return { ctx, errEl, dialog, onbState, calls }
+  ctx.render()
+  ctx.btn = controls().find(c => c.dataset.focusKey === 'account-steam')
+  return { ctx, errEl, dialog, onbState, calls, controls }
+}
+{
+  // Finishing with Browser must remove the launcher button even on already loaded cards.
+  const native = { key: 'native', label: 'GOG Galaxy' }
+  const { ctx, onbState, calls, controls } = makeOnbCtx(async s => { calls.saved = s.launcherGog })
+  onbState.launchers = { gog: { options: [native], chosen: native } }
+  const gog = () => ctx.launcherPreference('gog', 'launcherGog')
+  assert.deepEqual(Array.from(gog().choices, c => c.key), ['auto', 'native', 'browser'])
+  assert.equal(gog().selected, 'auto')
+  onbState.settings.launcherGog = 'lutris'
+  assert.equal(gog().selected, 'auto')
+  assert.equal(onbState.settings.launcherGog, 'lutris')
+  ctx.render()
+  const select = controls().find(c => c.tag === 'select')
+  assert.equal(select.value, 'auto')
+  assert.equal(onbState.settings.launcherGog, 'lutris')
+  select.value = 'browser'
+  select.change()
+  assert.equal(gog().selected, 'browser')
+  const row = {}, webBtn = {
+    parentElement: row,
+    before (button) { row.button = button },
+    focus () { ctx.document.activeElement = webBtn },
+  }
+  ctx.document.getElementById = () => ({ querySelectorAll: () => [row] })
+  ctx.bindLauncherButton(webBtn, 'gog', () => ({ remove () { delete row.button } }))
+  assert.ok(row.button)
+  ctx.document.activeElement = row.button
+  ctx.window.api.launchers = async () => ({ gog: { options: [native], chosen: calls.saved === 'browser' ? null : native } })
+  await ctx.finish()
+  assert.equal(onbState.launchers.gog.chosen, null)
+  assert.equal(row.button, undefined)
+  assert.equal(ctx.document.activeElement, webBtn, 'a removed launcher hands focus to its browser button')
+  assert.equal(calls.page, undefined, 'launcher refresh must not replace the focused game')
+  const focusedGame = ctx.document.activeElement = {}
+  ctx.window.api.launchers = async () => ({ gog: { options: [native], chosen: native } })
+  await ctx.refreshLauncherPrefs()
+  assert.ok(row.button)
+  assert.equal(ctx.document.activeElement, focusedGame)
 }
 {
   // a failed save keeps the dialog open, says so, and does not claim onboarded
@@ -611,6 +671,28 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(dialog.removed, true, 'a read-only config must not trap the user in the guide')
   assert.equal(calls.save, 1)
   assert.equal(onbState.settings.onboarded, false)
+}
+{
+  // An edit after a failed Skip invalidates the Escape shortcut for that failed write.
+  const writes = []
+  const { ctx, controls, dialog, errEl, onbState } = makeOnbCtx(async settings => {
+    writes.push(settings.launcherGog)
+    if (writes.length === 1) throw Error('disk full')
+  })
+  onbState.settings.launcherGog = 'auto'
+  onbState.launchers.gog = { options: [{ key: 'native', label: 'GOG Galaxy' }] }
+  ctx.render()
+  await ctx.finish()
+  assert.match(errEl.textContent, /Couldn't save/)
+  const select = controls().find(c => c.tag === 'select')
+  select.value = 'browser'
+  select.change()
+  ctx.keydown({ key: 'Escape', preventDefault () {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes, ['auto', 'browser'])
+  assert.equal(errEl.textContent, '')
+  assert.equal(dialog.removed, true)
+  assert.equal(onbState.settings.onboarded, true)
 }
 {
   // A sale-theme save can read the shared settings before Finish gets its answer.
@@ -651,6 +733,31 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(calls.loadData, 1, 'reload with cached launchers after discovery fails')
 }
 {
+  // Finish, Refresh all and a Settings click can all have launcher requests in flight.
+  const { ctx, onbState } = makeOnbCtx(async () => {})
+  const pending = []
+  ctx.window.api.launchers = () => new Promise(resolve => pending.push(resolve))
+  ctx.window.api.checkNow = async () => ({})
+  ctx.document.getElementById = id => id.startsWith('page-') ? { querySelectorAll: () => [] } : null
+  ctx.applyData = ctx.announceStatus = () => {}
+  vm.runInContext(between('async function loadData (', '\n// Red box'), ctx)
+  const finishing = ctx.finish()
+  await new Promise(resolve => setImmediate(resolve))
+  const forced = ctx.loadData(true)
+  const settings = ctx.refreshLauncherPrefs()
+  assert.equal(pending.length, 3)
+  const browser = { gog: { chosen: null } }
+  const galaxy = { gog: { chosen: { key: 'native', label: 'GOG Galaxy' } } }
+  pending[2](browser)
+  await settings
+  pending[1](galaxy)
+  await forced
+  assert.equal(onbState.launchers, browser, 'an older forced refresh must not undo Settings')
+  pending[0](galaxy)
+  await finishing
+  assert.equal(onbState.launchers, browser, 'an older guide refresh must not undo Settings')
+}
+{
   // Finish pressed twice while the first save is still in flight saves once
   let release
   const { ctx, dialog, calls } = makeOnbCtx(() => new Promise(r => { release = r }), () => Promise.resolve({}))
@@ -667,7 +774,7 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   await ctx.onboardingSignIn('steam', ctx.btn)
   assert.equal(calls.accounts?.steam?.name, 'kai')
   assert.equal(calls.loadData, 1, 'the new account\'s data loads even though the tour closed')
-  assert.equal(calls.render, 0, 'a closed dialog is not rendered')
+  assert.equal(ctx.dialog, null)
   assert.equal(errEl.textContent, '')
 }
 {
@@ -680,18 +787,57 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(calls.accounts, null)
 }
 {
+  // The sign-in window can outlive the Stores step or even the guide itself.
+  let cancel
+  const { ctx, errEl } = makeOnbCtx(async () => {}, () => new Promise((resolve, reject) => { cancel = reject }))
+  const pending = ctx.onboardingSignIn('steam', ctx.btn)
+  ctx.dialog = { contains: () => false, querySelector: () => errEl }
+  cancel('window closed')
+  await pending
+  assert.equal(errEl.textContent, '', 'the new guide must not report a previous sign-in error')
+}
+{
+  // A slow login must still load the account, but leave the current step alone.
+  const { ctx, calls } = makeOnbCtx(async () => {}, async () => ({ steam: { name: 'kai' } }))
+  const pending = ctx.onboardingSignIn('steam', ctx.btn)
+  ctx.step = 4
+  await pending
+  assert.equal(calls.loadData, 1)
+  assert.ok(ctx.dialog.contains(ctx.btn), 'no redraw on another step')
+}
+{
   // a rejected sign-in after the dialog closed stays quiet
   const { ctx, errEl } = makeOnbCtx(() => Promise.resolve(), () => Promise.reject('window closed'), true)
   await ctx.onboardingSignIn('steam', ctx.btn)
   assert.equal(errEl.textContent, '')
 }
 {
-  // a completed sign-in with the dialog open refreshes the data and re-renders the step
-  const { ctx, calls } = makeOnbCtx(() => Promise.resolve(), () => Promise.resolve({ steam: { name: 'kai' } }), false)
-  await ctx.onboardingSignIn('steam', ctx.btn)
-  assert.equal(calls.accounts?.steam?.name, 'kai')
+  // One store's success must leave the other pending button able to report a failure.
+  let cancel
+  const { ctx, calls, controls, errEl } = makeOnbCtx(async () => {}, key => key === 'steam'
+    ? Promise.resolve({ steam: { name: 'kai' } }) : new Promise((resolve, reject) => { cancel = reject }))
+  const gog = controls().find(c => c.dataset.focusKey === 'account-gog')
+  const first = ctx.btn.click()
+  const second = gog.click()
+  await first
+  assert.ok(controls().some(c => c.textContent?.includes('signed in as kai')))
   assert.equal(calls.loadData, 1)
-  assert.equal(calls.render, 1)
+  cancel('window closed')
+  await second
+  assert.equal(gog.textContent, 'Try again')
+  assert.match(errEl.textContent, /Sign-in did not finish/)
+}
+{
+  let complete
+  const { ctx, errEl, dialog } = makeOnbCtx(async () => { throw Error('disk full') }, () => new Promise(resolve => { complete = resolve }))
+  const pending = ctx.btn.click()
+  await ctx.finish()
+  complete({ steam: { name: 'kai' } })
+  await pending
+  ctx.render()
+  assert.match(errEl.textContent, /Couldn't save/)
+  ctx.keydown({ key: 'Escape', preventDefault () {} })
+  assert.equal(dialog.removed, true)
 }
 
 // the sidebar "Update to vX" box is not a live region: a newly offered version must be said once
@@ -843,7 +989,8 @@ h.state.redrawPending = false
     checkNow: async () => { calls.push('check'); return {} },
   } }
   for (const n of ['announceStatus', 'applyData', 'renderErrors', 'navigate', 'renderWishlist', 'renderFreeGames']) context[n] = () => {}
-  vm.runInContext(between('async function loadData (', '\n// Red box') + '\nglobalThis.loadData = loadData', context)
+  vm.runInContext(between('let launcherRequest =', '\nfunction renderLauncherPrefs (') + '\n' +
+    between('async function loadData (', '\n// Red box') + '\nglobalThis.loadData = loadData', context)
   assert.equal(h.state.refreshing, false)
   const first = context.loadData()
   assert.equal(h.state.refreshing, true)

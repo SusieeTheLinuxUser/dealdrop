@@ -1,6 +1,7 @@
 (() => {
   let step = 0, dialog = null, returnFocus = null, lastAnnouncedStep = -1, saving = false
   let tourOverlay = null, tourIndex = -1, saveFailed = false
+  let launchersChanged = false
   const api = () => window.dealDropOnboarding
   const labels = ['Welcome', 'Appearance', 'Notifications', 'Stores & launchers', 'Done']
   const tourStops = [
@@ -10,22 +11,34 @@
     { selector: null, title: 'Stay in the tray', copy: 'Closing this window hides DealDrop in the tray. Choose Quit from the tray menu to exit.' },
   ]
   const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b }
-  // Sign-in from the tour: the tour (or the whole dialog) can close while the store window is
-  // still open, so every step after the await first checks that the dialog still exists.
-  async function onboardingSignIn (key, b) {
+  // The store window can outlive this step or even the whole guide.
+  async function onboardingSignIn (key, b, name) {
     if (!dialog) return
-    saveFailed = false
-    dialog.querySelector('.onboarding-error').textContent = ''
+    if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = ''
     b.disabled = true; b.textContent = 'Opening…'
     try {
       api().setAccounts(await window.api.login(key))
       await api().loadData() // even after the tour closed: the new account's data must still load
-      if (!dialog) return
-      render()
+      if (!dialog || step !== 3) return
+      // Rebuilding the whole step would detach another store's pending sign-in button.
+      const row = dialog.querySelector(`[data-focus-key="account-${key}"]`)?.parentElement
+      if (row && api().state.accounts[key]) { renderAccount(row, key, name); fitDialog() }
     } catch {
-      if (!dialog) return
-      dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
+      if (!dialog?.contains(b)) return
+      if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = 'Sign-in did not finish. You can try later in Settings.'
       b.disabled = false; b.textContent = 'Try again'
+    }
+  }
+  function renderAccount (row, key, name) {
+    const account = api().state.accounts[key], status = document.createElement('span')
+    status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
+    row.replaceChildren()
+    if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
+    row.appendChild(status)
+    if (!account) {
+      const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget, name))
+      signIn.dataset.focusKey = 'account-' + key
+      row.appendChild(signIn)
     }
   }
   function start () {
@@ -67,18 +80,21 @@
       return
     }
     api().state.settings.onboarded = true
-    closeGuide()
-    // Discovery can stall. Keep the saved guide closed and reuse cached launchers on failure.
-    api().state.launchers = await window.api.launchers().catch(() => api().state.launchers)
+    await closeGuide()
     try { await api().loadData() } catch (err) { console.error('[onboarding refresh]', err) }
   }
   function closeGuide () {
+    // A failed disk write still leaves changed launchers active for this session.
+    const refresh = !saveFailed || launchersChanged
+    launchersChanged = false
     saving = false
     saveFailed = false
     api().state.onboardingOpen = false
     document.removeEventListener('keydown', keydown); removeEventListener('resize', fitDialog); dialog.remove(); dialog = null
     if (api().state.page === 'settings') api().renderSettings()
     returnFocus?.focus?.()
+    // Discovery can stall. Close the guide first, then refresh with a cached fallback.
+    if (refresh) return api().refreshLauncherPrefs()
   }
   function keydown (e) {
     if (e.key === 'Escape') {
@@ -101,8 +117,9 @@
     const focusKey = dialog.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null
     const stepChanged = lastAnnouncedStep !== step
     const settings = state.settings, body = dialog.querySelector('.onboarding-content')
-    saveFailed = false
-    dialog.querySelector('.onboarding-error').textContent = ''
+    // A login completing after a failed Skip must leave the warning and Escape route intact.
+    if (stepChanged) saveFailed = false
+    if (!saveFailed) dialog.querySelector('.onboarding-error').textContent = ''
     dialog.querySelector('.onboarding-count').textContent = 'Step ' + (step + 1) + ' of 5'
     if (lastAnnouncedStep !== step) {
       dialog.querySelector('.onboarding-sr-only').textContent = 'Step ' + (step + 1) + ' of 5: ' + labels[step]
@@ -113,12 +130,19 @@
     body.replaceChildren()
     const title = document.createElement('h2'); title.id = 'onboarding-title'; title.textContent = labels[step]; body.appendChild(title)
     const p = text => { const el = document.createElement('p'); el.className = 'onboarding-copy'; el.textContent = text; body.appendChild(el) }
+    // Escape may skip a failed write only while those same choices are still on screen.
+    const setChoice = (key, value) => {
+      settings[key] = value
+      if (!saveFailed) return
+      saveFailed = false
+      dialog.querySelector('.onboarding-error').textContent = ''
+    }
     const toggle = row => {
       const wrap = document.createElement('div'); wrap.className = 'onboarding-toggle-row'
       const copy = document.createElement('div'), label = document.createElement('strong'), sub = document.createElement('small')
       label.textContent = row.label; sub.className = 'onboarding-sub'; sub.textContent = row.sub; copy.append(label, sub)
       if (row.gamerpower) { sub.replaceChildren(document.createTextNode('Epic, Steam, GOG & ')); const a = document.createElement('a'); a.href = '#'; a.dataset.href = 'https://www.gamerpower.com'; a.textContent = 'GamerPower'; sub.append(a, document.createTextNode(' giveaways')) }
-      const b = button('', 'onboarding-toggle' + (settings[row.key] ? ' on' : ''), () => { settings[row.key] = !settings[row.key]; b.classList.toggle('on', settings[row.key]); b.setAttribute('aria-pressed', String(settings[row.key])); if (row.key === 'rounded' || row.key === 'effects') api().applyTheme() })
+      const b = button('', 'onboarding-toggle' + (settings[row.key] ? ' on' : ''), () => { setChoice(row.key, !settings[row.key]); b.classList.toggle('on', settings[row.key]); b.setAttribute('aria-pressed', String(settings[row.key])); if (row.key === 'rounded' || row.key === 'effects') api().applyTheme() })
       b.setAttribute('aria-label', row.label); b.setAttribute('aria-pressed', String(Boolean(settings[row.key])))
       wrap.append(copy, b); return wrap
     }
@@ -128,7 +152,7 @@
       const themes = document.createElement('div'); themes.className = 'onboarding-themes'
       Object.entries(baseThemes).forEach(([key, theme]) => {
         const selected = settings.theme === key || (!baseThemes[settings.theme] && settings.baseTheme === key)
-        const b = button('', 'onboarding-choice' + (selected ? ' active' : ''), () => { api().state.onboardingThemePicked = true; settings.theme = key; settings.baseTheme = key; applyTheme(); render() })
+        const b = button('', 'onboarding-choice' + (selected ? ' active' : ''), () => { api().state.onboardingThemePicked = true; setChoice('theme', key); settings.baseTheme = key; applyTheme(); render() })
         b.dataset.focusKey = 'theme-' + key; b.setAttribute('aria-pressed', String(selected))
         const swatch = document.createElement('span'); swatch.className = 'onboarding-swatch'; swatch.setAttribute('aria-hidden', 'true')
         theme.sw.forEach((_, i) => { const color = document.createElement('i'); color.className = 'onboarding-swatch-color ' + key + '-' + i; swatch.appendChild(color) })
@@ -141,26 +165,24 @@
       notificationToggles.forEach(row => body.appendChild(toggle(row)))
       const label = document.createElement('strong'); label.className = 'onboarding-label'; label.textContent = 'Check every'; body.appendChild(label)
       const choices = document.createElement('div'); choices.className = 'onboarding-choices'
-      ;[15,60,240,720].forEach(n => { const name = n < 60 ? n + ' min' : n / 60 + ' hr'; const b = button(name, 'onboarding-choice' + (settings.checkInterval === n ? ' active' : ''), () => { settings.checkInterval = n; render() }); b.dataset.focusKey = 'interval-' + n; b.setAttribute('aria-pressed', String(settings.checkInterval === n)); choices.appendChild(b) })
+      ;[15,60,240,720].forEach(n => { const name = n < 60 ? n + ' min' : n / 60 + ' hr'; const b = button(name, 'onboarding-choice' + (settings.checkInterval === n ? ' active' : ''), () => { setChoice('checkInterval', n); render() }); b.dataset.focusKey = 'interval-' + n; b.setAttribute('aria-pressed', String(settings.checkInterval === n)); choices.appendChild(b) })
       body.appendChild(choices)
     }
     if (step === 3) {
       p("Sign-in is optional and enables wishlist alerts. You sign in on the store's own page; DealDrop keeps the sign-in only on this computer.")
       ;[['steam','Steam'],['gog','GOG'],['epic','Epic Games']].forEach(([key,name]) => {
         const row = document.createElement('div'); row.className = 'onboarding-account'
-        const account = state.accounts[key], status = document.createElement('span')
-        status.textContent = account ? name + ' — signed in as ' + (account.name || name + ' user') : name + ' — not signed in'
-        if (account?.avatar) { const image = document.createElement('img'); image.src = account.avatar; image.alt = ''; row.appendChild(image) }
-        row.appendChild(status)
-        if (!account) { const signIn = button('Sign in', 'onboarding-secondary', e => onboardingSignIn(key, e.currentTarget)); signIn.dataset.focusKey = 'account-' + key; row.appendChild(signIn) }
+        renderAccount(row, key, name)
         body.appendChild(row)
         if (key !== 'steam' && (state.launchers[key]?.options?.length ?? 0) > 0) {
           const pref = key === 'gog' ? 'launcherGog' : 'launcherEpic', label = document.createElement('label'); label.className = 'onboarding-pref'
           const shortName = name === 'Epic Games' ? 'Epic' : name
           label.textContent = 'Open ' + shortName + ' games in '
           const select = document.createElement('select'); select.setAttribute('aria-label', 'Open ' + shortName + ' games in')
-          ;[{key:'auto',label:'Auto'}, ...state.launchers[key].options, {key:'browser',label:'Browser'}].forEach(o => { const option = document.createElement('option'); option.value = o.key; option.textContent = o.label; select.appendChild(option) })
-          select.value = settings[pref] || 'auto'; select.addEventListener('change', () => { settings[pref] = select.value })
+          const { choices, selected } = api().launcherPreference(key, pref)
+          choices.forEach(o => { const option = document.createElement('option'); option.value = o.key; option.textContent = o.label; select.appendChild(option) })
+          select.value = selected
+          select.addEventListener('change', () => { setChoice(pref, select.value); launchersChanged = true })
           label.appendChild(select); body.appendChild(label)
         }
       })
