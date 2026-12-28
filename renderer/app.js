@@ -1002,7 +1002,10 @@ function makeTargetEditor (w, btn) {
     if (deferRedraw()) { btn.focus(); announceStatus(message); return } // redrawPending stays set until the last editor closes
     state.redrawPending = false
     renderWishlist()
-    document.getElementById(list)?.querySelector(`[data-target-key="${CSS.escape(key)}"]`)?.focus()
+    const root = document.getElementById(list)
+    const target = root?.querySelector(`[data-target-key="${CSS.escape(key)}"]`)
+    const focus = target ?? root?.querySelector(`[data-game-key="${CSS.escape(key)}"]`)
+    focus?.focus()
     announceStatus(message)
   }
   if (w.priceInfo?.currency === 'USD') {
@@ -1075,6 +1078,7 @@ function makeWishlistRow (w, isNew = false) {
   const main = document.createElement('button')
   main.type = 'button'
   main.className = 'wishlist-main'
+  main.dataset.gameKey = targetKey(w)
 
   const thumb = document.createElement('img')
   thumb.className = 'wishlist-thumb'

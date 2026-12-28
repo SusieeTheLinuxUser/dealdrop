@@ -676,7 +676,9 @@ fn sale_memory_key(theme: &str, now_ms: u64) -> String {
 fn sale_key_after_poll(on: bool, key: &str, last_sale_key: Option<String>, off_polls: u64) -> (Option<String>, u64) {
     if on {
         let theme = key.split('@').next().unwrap_or(key);
-        let set = theme != "steam-sale" || last_sale_key.is_none();
+        // A poll finishing just after the calendar cutoff can lose this sale's date.
+        let drops_date = last_sale_key.as_deref().and_then(|k| k.split_once('@')).is_some_and(|(old, _)| old == key);
+        let set = !drops_date && (theme != "steam-sale" || last_sale_key.is_none());
         (if set { Some(key.to_string()) } else { last_sale_key }, 0)
     } else {
         let n = off_polls + 1;
@@ -3582,6 +3584,9 @@ mod tests {
         assert!(super::is_new_sale(Some("autumn"), "winter"));
         assert!(!super::is_new_sale(Some("winter"), "winter@2026-12-17")); // old config, same sale
         assert!(super::is_new_sale(Some("winter@2025-12-18"), "winter@2026-12-17"));
+        let (last, _) = super::sale_key_after_poll(true, "winter", Some("winter@2025-12-18".into()), 0);
+        assert_eq!(last.as_deref(), Some("winter@2025-12-18"));
+        assert!(super::is_new_sale(last.as_deref(), "winter@2026-12-17"));
         assert!(!super::is_new_sale(Some("winter@2026-12-17"), "winter@2026-12-17"));
     }
 

@@ -226,11 +226,11 @@ mod tests {
         // A bundle path with spaces stays one argument after --bundle
         let args: Vec<_> = install_command("--user", std::path::Path::new("/cache/My Updates/dealdrop-update.flatpak"))
             .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[1..], ["flatpak", "install", "--user", "-y", "--reinstall", "--bundle", "/cache/My Updates/dealdrop-update.flatpak"]);
+        assert_eq!(host_args(&args), ["flatpak", "install", "--user", "-y", "--reinstall", "--bundle", "/cache/My Updates/dealdrop-update.flatpak"]);
         // The instance id travels as $1, never spliced into the script text
         let cmd = restart_command("0cf9 weird -id");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let rest = restart_host_args(&args);
+        let rest = host_args(&args);
         assert_eq!(&rest[..2], &["sh", "-c"]);
         assert!(!rest[2].contains("0cf9"), "the id must not be inside the script: {}", rest[2]);
         assert_eq!(&rest[3..], &["sh", "0cf9 weird -id", APP_ID]);
@@ -262,9 +262,11 @@ mod tests {
             cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let install = |flag: &'static str| ["flatpak", "install", flag, "-y", "--reinstall", "--bundle", "/cache/dealdrop-update.flatpak"];
-        assert_eq!(args("--user")[1..], install("--user"));
-        assert_eq!(args("--system")[1..=1], ["pkexec"]);
-        assert_eq!(args("--system")[2..], install("--system"));
+        assert_eq!(host_args(&args("--user")), install("--user"));
+        let system = args("--system");
+        let rest = host_args(&system);
+        assert_eq!(rest[0], "pkexec");
+        assert_eq!(rest[1..], install("--system"));
     }
 
     #[test]
@@ -281,7 +283,8 @@ mod tests {
         let cmd = origin_command("--user");
         assert_eq!(cmd.get_program(), "timeout");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[3..], ["flatpak-spawn", "--host", "flatpak", "info", "--user", "--show-origin", APP_ID]);
+        assert_eq!(args[3], "flatpak-spawn");
+        assert_eq!(host_args(&args[4..]), ["flatpak", "info", "--user", "--show-origin", APP_ID]);
     }
 
     #[test]
@@ -289,14 +292,14 @@ mod tests {
         let cmd = restart_command("1234567");
         assert_eq!(cmd.get_program(), "flatpak-spawn");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let rest = restart_host_args(&args);
+        let rest = host_args(&args);
         assert_eq!(&rest[..2], &["sh", "-c"]);
         let script = &rest[2];
         assert!(script.contains("flatpak ps") && script.contains("flatpak run"), "{script}");
         assert_eq!(&rest[3..], &["sh", "1234567", APP_ID]); // $1 = instance to wait for, $2 = the app
     }
 
-    fn restart_host_args(args: &[String]) -> &[String] {
+    fn host_args(args: &[String]) -> &[String] {
         assert_eq!(args.first().map(String::as_str), Some("--host"));
         if args.get(1).is_some_and(|a| a.starts_with("--env=FLATPAK_USER_DIR=")) { &args[2..] } else { &args[1..] }
     }

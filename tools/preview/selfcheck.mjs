@@ -639,6 +639,18 @@ function makeOnbCtx (saveImpl, loginImpl, closeOnLogin) {
   assert.equal(errEl.textContent, '')
 }
 {
+  // Launcher discovery can stall after a successful save.
+  const { ctx, dialog, calls } = makeOnbCtx(async () => {}, async () => ({}))
+  let rejectDiscovery
+  ctx.window.api.launchers = () => new Promise((resolve, reject) => { rejectDiscovery = reject })
+  const finishing = ctx.finish()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(dialog.removed, true, 'launcher discovery must not block closing the guide')
+  rejectDiscovery(new Error('unavailable'))
+  await finishing
+  assert.equal(calls.loadData, 1, 'reload with cached launchers after discovery fails')
+}
+{
   // Finish pressed twice while the first save is still in flight saves once
   let release
   const { ctx, dialog, calls } = makeOnbCtx(() => new Promise(r => { release = r }), () => Promise.resolve({}))
@@ -1012,6 +1024,12 @@ h.state.redrawPending = false
   assert.equal(renders, 1, 'no other editor open: the list re-renders to show the new target tag')
   assert.equal(ctx.state.redrawPending, false)
   assert.equal(ctx.state.settings.priceTargets['steam:1'], 7)
+  const main = mkEl()
+  ctx.document.getElementById = () => ({ querySelector: sel => sel === '[data-game-key="steam:1"]' ? main : null })
+  const foreign = ctx.makeTargetEditor({ ...w, priceInfo: { currency: 'EUR' } }, mkBtn())
+  foreign.parentElement = { classList: { remove () {} } }
+  foreign.children.find(el => el.textContent === 'Clear').handlers.click[0]()
+  assert.equal(main.focused, true, 'clearing a non-USD target returns focus to the game')
 }
 
 console.log('Renderer self-check passed (price targets, escaping, hidden titles, search ranking, filters, store filter, UI preference merge, claimed games (title keys), seen deals, wishlist seen per tab, list paging, next sale, refresh age, sale themes incl. a banner-less live sale, queued refresh, deferred redraw, J/K navigation, money and date labels, poll data signature, ProtonDB tiers, lowest-ever rule, sale keys, countdown thresholds, theme/CSS consistency, failed update check, failed-check empty states (wishlist, free games), sign-out failures, settings save failures, onboarding finish save and double-press, onboarding sign-in after close, keyboard/screen-reader audit: named buttons, keyboard-operable store avatar, announced loading/empty/error states, dialog roles and focus return, tab/filter state, img alts, field labels, focus outlines).')
