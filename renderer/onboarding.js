@@ -67,9 +67,10 @@
       return
     }
     api().state.settings.onboarded = true
-    api().state.launchers = await window.api.launchers().catch(() => api().state.launchers)
-    try { await api().loadData() } catch {}
     closeGuide()
+    // Discovery can stall. Keep the saved guide closed and reuse cached launchers on failure.
+    api().state.launchers = await window.api.launchers().catch(() => api().state.launchers)
+    try { await api().loadData() } catch (err) { console.error('[onboarding refresh]', err) }
   }
   function closeGuide () {
     saving = false
