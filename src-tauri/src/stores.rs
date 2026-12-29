@@ -229,7 +229,7 @@ pub async fn gog_wishlist(access: &str) -> R<Vec<WishItem>> {
             // A failed prices call fails the wishlist like a failed products call: priceless rows would
             // silently disable price targets and replace the last good rows.
             match (info, prices) {
-                (Ok(info), Ok(prices)) => Ok(parse_gog_wishlist_products(&info, &prices)),
+                (Ok(info), Ok(prices)) => gog_wishlist_chunk(&info, &prices),
                 (info, prices) => Err(info.err().or(prices.err()).unwrap_or_else(|| "GOG products request failed".into())),
             }
         }
@@ -252,6 +252,10 @@ fn parse_gog_wishlist_ids(v: &Value) -> R<Vec<String>> {
         Value::Array(a) if a.is_empty() => Ok(vec![]),
         _ => Err("GOG sent a wishlist DealDrop doesn't understand".into()),
     }
+}
+
+fn gog_wishlist_chunk(products: &Value, prices: &Value) -> R<Vec<WishItem>> {
+    Ok(parse_gog_wishlist_products(products, prices))
 }
 
 fn parse_gog_wishlist_products(products: &Value, prices: &Value) -> Vec<WishItem> {
@@ -540,6 +544,19 @@ mod unit {
         assert_eq!(super::parse_gog_wishlist_ids(&json!({"wishlist": null})).unwrap_err(), e);
         assert_eq!(super::parse_gog_wishlist_ids(&json!({"wishlist": ["10"]})).unwrap_err(), e);
         assert_eq!(super::parse_gog_wishlist_ids(&serde_json::Value::Null).unwrap_err(), e);
+    }
+
+    #[test]
+    fn broken_gog_chunk_cannot_erase_part_of_a_wishlist() {
+        let products = json!([{"id": 7, "title": "Game"}]);
+        let prices = json!({"_embedded": {"items": []}});
+        let error = json!({"error": "temporarily unavailable"});
+        assert!(super::gog_wishlist_chunk(&error, &prices).is_err());
+        assert!(super::gog_wishlist_chunk(&products, &error).is_err());
+        // A real list can contain games for which the store has no price.
+        let rows = super::gog_wishlist_chunk(&products, &prices).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].price_info.is_none());
     }
 
     #[test]

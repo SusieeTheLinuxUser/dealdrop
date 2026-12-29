@@ -401,7 +401,11 @@ fn urlenc(t: &str) -> String {
 }
 
 pub async fn featured_categories() -> R<Value> {
-    get_json("https://store.steampowered.com/api/featuredcategories/?cc=us&l=en").await
+    get_json("https://store.steampowered.com/api/featuredcategories/?cc=us&l=en").await.and_then(checked_categories)
+}
+
+fn checked_categories(v: Value) -> R<Value> {
+    Ok(v)
 }
 
 fn spotlights(fdc: &Value) -> Vec<Value> {
@@ -708,7 +712,7 @@ fn parse_steam_sales(body: &str) -> R<Vec<Deal>> {
 pub async fn steam_wishlist(steam_id: &str) -> R<Vec<WishItem>> {
     let ids = parse_steam_wishlist_ids(&get_json(&format!(
         "https://api.steampowered.com/IWishlistService/GetWishlist/v1?steamid={steam_id}"
-    )).await?);
+    )).await?)?;
     let info = if ids.is_empty() { HashMap::new() } else { steam_items(&ids).await? };
     Ok(wishlist_rows(ids, info))
 }
@@ -733,14 +737,14 @@ fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> Vec<Wish
 
 /// Appids in display order: user-ranked first (by rank), then unranked newest first. A duplicate
 /// appid in the reply lists the game once.
-fn parse_steam_wishlist_ids(v: &Value) -> Vec<String> {
+fn parse_steam_wishlist_ids(v: &Value) -> R<Vec<String>> {
     let mut raw: Vec<(String, u64, u64)> = v["response"]["items"].as_array().into_iter().flatten()
         .filter_map(|i| Some((i["appid"].as_u64()?.to_string(), i["priority"].as_u64().unwrap_or(0), i["date_added"].as_u64().unwrap_or(0))))
         .collect();
     // priority 0 means "unranked" — user-ranked entries first, then newest
     raw.sort_by_key(|(_, p, added)| (*p == 0, *p, std::cmp::Reverse(*added)));
     let mut seen = std::collections::HashSet::new();
-    raw.into_iter().filter(|r| seen.insert(r.0.clone())).map(|r| r.0).collect()
+    Ok(raw.into_iter().filter(|r| seen.insert(r.0.clone())).map(|r| r.0).collect())
 }
 
 /// Distinguishes "wishlist is empty" from "we can't see it".
@@ -2148,7 +2152,7 @@ pub(crate) mod unit {
             {"appid": 20, "priority": 0, "date_added": 7},
             {"appid": "not a number"}
         ]}});
-        assert_eq!(super::parse_steam_wishlist_ids(&v), ["10", "20"]);
+        assert_eq!(super::parse_steam_wishlist_ids(&v).unwrap(), ["10", "20"]);
         // a details chunk with no store_items (or none for the requested ids) is an error-shaped
         // 200 answer: the call fails, so the poll keeps the last good wishlist rows
         assert!(super::steam_items_chunk(&json!({"response": {}})).is_err());
@@ -2276,6 +2280,63 @@ pub(crate) mod unit {
         assert_eq!(v[0].url, "https://www.gamerpower.com/open/wondering-heart-epic-games-giveaway");
         assert_eq!(v[0].app_id, None);
         assert_eq!((v[1].title.as_str(), v[1].source.as_str()), ("TTPK (Stove)", "other"));
+    }
+
+    #[test]
+    fn broken_hot_deals_do_not_replace_the_last_list() {
+        let body = r#"[{"dealID":"a","title":"Game","storeID":"1","salePrice":null,"normalPrice":"20.00"}]"#;
+        assert!(super::parse_cheapshark_deals(body, &Default::default()).is_err());
+    }
+
+    #[test]
+    fn broken_offers_do_not_rearm_a_hit_price_target() {
+        use super::{Price, WishItem};
+        use std::collections::{HashMap, HashSet};
+        let stores = HashMap::from([("1".into(), "Steam".into())]);
+        let targets = HashMap::from([("steam:620".into(), 5.0)]);
+        let mut fired = HashMap::new();
+        let offer = r#"{"36":{"deals":[{"dealID":"a","storeID":"1","price":"4.00"}]}}"#;
+        for (body, expected_hits) in [(offer, 1), (r#"{"36":null}"#, 0), (offer, 0),
+                                     (r#"{"36":{"deals":[]}}"#, 0), (offer, 1)] {
+            let mut rows = [WishItem {
+                store: "steam".into(), id: "620".into(),
+                price_info: Some(Price { fin: 10.0, currency: Some("USD".into()), ..Default::default() }),
+                ..Default::default()
+            }];
+            let games = super::parse_cheapshark_games(body);
+            let answered = super::assign_cheapest(&mut rows, &[(0, "36".into())], &games, &stores);
+            let mut unanswered = HashSet::new();
+            if answered.is_empty() { unanswered.insert(crate::sale_key(&rows[0])); }
+            let (hits, next) = crate::target_hits(&rows, &targets, &fired, &[], &unanswered);
+            assert_eq!(hits.len(), expected_hits, "{body}");
+            fired = next;
+        }
+    }
+
+    #[test]
+    fn broken_categories_do_not_seed_free_weekends_or_end_a_sale() {
+        use serde_json::json;
+        for v in [json!({"success": false}), json!({}), json!({"specials": {"items": null}})] {
+            let result = super::checked_categories(v);
+            let (seed, _, _) = crate::priming_plan(false, &Default::default(), &[("steam-fw", result.is_ok())]);
+            assert!(seed.is_empty(), "a failed response must leave the first real weekend list silent");
+            assert!(result.is_err());
+        }
+        assert!(super::checked_categories(json!({"specials":{"items":[]}})).is_ok());
+    }
+
+    #[test]
+    fn broken_steam_wishlist_keeps_cached_games() {
+        use serde_json::json;
+        let prev = crate::Snapshot { wishlist: super::wishlist_rows(vec!["620".into()], Default::default()), ..Default::default() };
+        for v in [json!({"error":"unavailable"}), json!({"response":{"items":null}}), json!({"response":{"items":[{}]}})] {
+            let result = super::parse_steam_wishlist_ids(&v).map(|ids| super::wishlist_rows(ids, Default::default()));
+            let mut errors = Default::default();
+            let rows = crate::keep_or_fail(result, "steam", &prev, &mut errors);
+            assert_eq!(rows.len(), 1, "{v}");
+            assert!(crate::answered_rows(&rows, &errors).is_empty());
+        }
+        assert!(super::parse_steam_wishlist_ids(&json!({"response":{"items":[]}})).unwrap().is_empty());
     }
 
     #[test]
@@ -2680,9 +2741,9 @@ pub(crate) mod unit {
             {"appid": 50},
             {"priority": 3}
         ]}});
-        assert_eq!(super::parse_steam_wishlist_ids(&v), ["40", "20", "30", "10", "50"]);
+        assert_eq!(super::parse_steam_wishlist_ids(&v).unwrap(), ["40", "20", "30", "10", "50"]);
         // Empty wishlist: Steam returns an empty response object
-        assert!(super::parse_steam_wishlist_ids(&json!({"response": {}})).is_empty());
+        assert!(super::parse_steam_wishlist_ids(&json!({"response": {}})).unwrap().is_empty());
     }
 
     #[test]
@@ -3125,7 +3186,7 @@ pub(crate) mod unit {
         let fdc = json!({"0": {"id": "cat_spotlight", "items": [{"name": "Free Weekend", "url": "https://store.steampowered.com/app/313120"}, {"name": "Autumn Sale", "url": "https://store.steampowered.com/sale/autumn2026"}]},
             "coming_soon": {"items": [{"id": 42, "discount_percent": 100}]}, "specials": {"items": [{"discount_percent": 60}]}});
         for m in mutations(&fdc) { super::steam_free_weekend_ids(&m); super::steam_sale_from(&m); }
-        for m in mutations(&json!({"response": {"items": [{"appid": 10, "priority": 1, "date_added": 5}]}})) { super::parse_steam_wishlist_ids(&m); }
+        for m in mutations(&json!({"response": {"items": [{"appid": 10, "priority": 1, "date_added": 5}]}})) { let _ = super::parse_steam_wishlist_ids(&m); }
         let epic = json!({"data": {"Catalog": {"searchStore": {"elements": [{"title": "Control", "id": "o1", "productSlug": "control/home",
             "promotions": {"promotionalOffers": [{"promotionalOffers": [{"startDate": "s", "endDate": "e", "discountSetting": {"discountPercentage": 0}}]}],
                            "upcomingPromotionalOffers": [{"promotionalOffers": [{"startDate": "s", "discountSetting": {"discountPercentage": 0}}]}]},
