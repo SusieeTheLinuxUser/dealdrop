@@ -255,6 +255,10 @@ fn parse_gog_wishlist_ids(v: &Value) -> R<Vec<String>> {
 }
 
 fn gog_wishlist_chunk(products: &Value, prices: &Value) -> R<Vec<WishItem>> {
+    // A failed chunk must not make its games look removed when other chunks succeed.
+    if !products.is_array() || !prices["_embedded"]["items"].is_array() {
+        return Err("GOG sent an unexpected wishlist product or price reply".into());
+    }
     Ok(parse_gog_wishlist_products(products, prices))
 }
 

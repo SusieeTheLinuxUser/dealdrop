@@ -35,6 +35,7 @@ Read this before you change `renderer/`. To see a change without the app, use th
 - A poll redraws the open page. Before any redraw, ask `deferRedraw()`: an open price-target editor would lose what the user typed. The redraw then waits until the editor closes. A poll leaves the Settings page alone, apart from its accounts and theme list.
 - Settings are saved through `persistSettings`, which shows a failed save in the error box. Only the first-run guide saves by itself, so it can stay open and say what went wrong.
 - A page's "New" tags are cleared when the user leaves it or hides the window (`markSeen`), and only if it was really on screen. `state.pageShown` is set from `requestAnimationFrame`, which doesn't run in a hidden window.
+- After a restart a failed store has no cached rows. Keep its saved sale and wishlist IDs until it answers, or all its old discounts will look new. `salesSeenIds` matches the store names in `run_poll` errors.
 - `renderer/api.js` is the only bridge to backend commands. `app.js` calls just two Tauri APIs itself: resizing the window and reading the app version.
 - `selfcheck.mjs` cuts functions out of `app.js` by their text (`between`). Renaming or moving one can break it.
 

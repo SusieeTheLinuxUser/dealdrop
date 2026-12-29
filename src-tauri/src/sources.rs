@@ -405,6 +405,11 @@ pub async fn featured_categories() -> R<Value> {
 }
 
 fn checked_categories(v: Value) -> R<Value> {
+    // Steam can omit the spotlight. With no category lists at all, neither
+    // sale detection nor the free-weekend list has a usable answer.
+    if !v.as_object().is_some_and(|o| o.values().any(|c| c["items"].is_array())) {
+        return Err("Steam featured categories reply has no item lists".into());
+    }
     Ok(v)
 }
 
@@ -738,9 +743,16 @@ fn wishlist_rows(ids: Vec<String>, info: HashMap<String, SteamItem>) -> Vec<Wish
 /// Appids in display order: user-ranked first (by rank), then unranked newest first. A duplicate
 /// appid in the reply lists the game once.
 fn parse_steam_wishlist_ids(v: &Value) -> R<Vec<String>> {
-    let mut raw: Vec<(String, u64, u64)> = v["response"]["items"].as_array().into_iter().flatten()
+    // Steam omits items for an empty or private wishlist.
+    let items = match v["response"].get("items") {
+        None if v["response"].as_object().is_some_and(|o| o.is_empty()) => return Ok(vec![]),
+        Some(Value::Array(items)) => items,
+        _ => return Err("Steam sent an unexpected wishlist reply".into()),
+    };
+    let mut raw: Vec<(String, u64, u64)> = items.iter()
         .filter_map(|i| Some((i["appid"].as_u64()?.to_string(), i["priority"].as_u64().unwrap_or(0), i["date_added"].as_u64().unwrap_or(0))))
         .collect();
+    if !items.is_empty() && raw.is_empty() { return Err("Steam wishlist has no readable app ids".into()); }
     // priority 0 means "unranked" — user-ranked entries first, then newest
     raw.sort_by_key(|(_, p, added)| (*p == 0, *p, std::cmp::Reverse(*added)));
     let mut seen = std::collections::HashSet::new();
@@ -1171,6 +1183,7 @@ async fn cheapshark_games(ids: impl IntoIterator<Item = String>) -> (HashMap<Str
 /// One game from a `games?ids=` answer: its cheapest offer and that deal's id, the all-time low,
 /// and each current deal's store (dealID → storeID).
 struct CsGame {
+    offers_complete: bool,
     cheapest: Option<f64>,
     deal: Option<String>,
     lowest: Option<f64>,
@@ -1206,14 +1219,19 @@ fn parse_cheapshark_games(body: &str) -> HashMap<String, CsGame> {
         // `deals[].price`, kept together with that deal's id and store.
         let mut deal_store = HashMap::new();
         let mut best: Option<(f64, String)> = None;
-        for d in g["deals"].as_array().into_iter().flatten() {
-            let Some(deal_id) = s(&d["dealID"]) else { continue };
+        let deals = g["deals"].as_array();
+        // A genuine empty array confirms there are no offers. Even one
+        // unreadable row could be the previous cheapest deal.
+        let mut offers_complete = deals.is_some();
+        for d in deals.into_iter().flatten() {
+            let Some(deal_id) = s(&d["dealID"]) else { offers_complete = false; continue };
             if let Some(sid) = s(&d["storeID"]) { deal_store.insert(deal_id.clone(), sid); }
             if let Some(price) = money(&d["price"]) {
                 if best.as_ref().map_or(true, |(p, _)| price < *p) { best = Some((price, deal_id)); }
-            }
+            } else { offers_complete = false; }
         }
         Some((id.clone(), CsGame {
+            offers_complete,
             cheapest: best.as_ref().map(|(p, _)| *p),
             deal: best.map(|(_, d)| d),
             lowest: money(&g["cheapestPriceEver"]["price"]),
@@ -1240,7 +1258,7 @@ fn parse_cheapshark_lowest(body: &str) -> HashMap<String, f64> {
 fn parse_cheapshark_deals(body: &str, stores: &HashMap<String, String>) -> R<Vec<Deal>> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let rows = v.as_array().ok_or("CheapShark deals reply is not a list")?;
-    Ok(rows.iter().filter_map(|d| {
+    let deals: Vec<_> = rows.iter().filter_map(|d| {
         let id = s(&d["dealID"])?;
         let (price, regular) = (money(&d["salePrice"])?, money(&d["normalPrice"])?);
         if price > regular { return None; } // savings and prices disagree: a garbled row, not a deal
@@ -1258,7 +1276,9 @@ fn parse_cheapshark_deals(body: &str, stores: &HashMap<String, String>) -> R<Vec
             rating,
             ..Default::default()
         })
-    }).collect())
+    }).collect();
+    if !rows.is_empty() && deals.is_empty() { return Err("CheapShark returned no readable hot deals".into()); }
+    Ok(deals)
 }
 
 /// CheapShark prices are USD, so only USD-priced items are compared (GOG may use the account's currency).
@@ -1366,7 +1386,7 @@ pub async fn attach_cheapest_in(
 
 /// Set `cheapest` (only when strictly cheaper than the store's own price, and only with a store name
 /// and link) and `lowest` (all-time low, on-sale items) from a `games?ids=` answer. Returns the
-/// answered item indexes: an item counts as answered only when its game is in the answer.
+/// answered item indexes. Price history alone cannot confirm that an offer ended.
 fn assign_cheapest(
     items: &mut [WishItem],
     resolved: &[(usize, String)],
@@ -1376,8 +1396,9 @@ fn assign_cheapest(
     let mut answered: Vec<usize> = vec![];
     for &(i, ref game) in resolved {
         let Some(g) = games.get(game) else { continue }; // batch failed or no such game: unanswered
-        answered.push(i);
         if items[i].price_info.as_ref().is_some_and(|p| p.discount > 0) { items[i].lowest = g.lowest; }
+        if !g.offers_complete { continue; }
+        answered.push(i);
         let (Some(price), Some(deal)) = (g.cheapest, g.deal.as_deref()) else { continue };
         if !items[i].price_info.as_ref().is_some_and(|p| price + 0.005 < p.fin) { continue }
         match g.deal_store.get(deal).and_then(|sid| stores.get(sid).cloned()) {
@@ -2296,8 +2317,12 @@ pub(crate) mod unit {
         let targets = HashMap::from([("steam:620".into(), 5.0)]);
         let mut fired = HashMap::new();
         let offer = r#"{"36":{"deals":[{"dealID":"a","storeID":"1","price":"4.00"}]}}"#;
-        for (body, expected_hits) in [(offer, 1), (r#"{"36":null}"#, 0), (offer, 0),
-                                     (r#"{"36":{"deals":[]}}"#, 0), (offer, 1)] {
+        let partial = r#"{"36":{"deals":[{"dealID":"a","price":null},{"dealID":"b","storeID":"1","price":"8.00"}]}}"#;
+        for (body, expected_hits, stays_fired) in [
+            (offer, 1, true), (r#"{"36":null}"#, 0, true), (offer, 0, true),
+            (partial, 0, true), (offer, 0, true),
+            (r#"{"36":{"deals":[]}}"#, 0, false), (offer, 1, true),
+        ] {
             let mut rows = [WishItem {
                 store: "steam".into(), id: "620".into(),
                 price_info: Some(Price { fin: 10.0, currency: Some("USD".into()), ..Default::default() }),
@@ -2309,6 +2334,7 @@ pub(crate) mod unit {
             if answered.is_empty() { unanswered.insert(crate::sale_key(&rows[0])); }
             let (hits, next) = crate::target_hits(&rows, &targets, &fired, &[], &unanswered);
             assert_eq!(hits.len(), expected_hits, "{body}");
+            assert_eq!(next.contains_key("steam:620"), stays_fired, "{body}");
             fired = next;
         }
     }
@@ -2410,11 +2436,11 @@ pub(crate) mod unit {
         // a game missing from the answer stays unanswered, so the poll keeps its earlier offer
         let answered = super::assign_cheapest(&mut items, &[(0, "999".to_string())], &games, &stores);
         assert!(answered.is_empty());
-        // a game whose cheapest deal price is not usable gets no $0 offer, but is still answered
+        // An unreadable price cannot confirm the end of the earlier offer.
         let bad = super::parse_cheapshark_games(r#"{"36": {"deals": [{"dealID": "d620", "storeID": "2", "price": "NaN"}]}}"#);
         let mut items = vec![item("620", 19.99, 50)];
         let answered = super::assign_cheapest(&mut items, &[(0, "36".to_string())], &bad, &stores);
-        assert_eq!(answered, vec![0]);
+        assert!(answered.is_empty());
         assert!(items[0].cheapest.is_none() && items[0].lowest.is_none());
         // a cheaper offer whose store is unknown is not answered (the poll keeps the earlier offer)
         let no_store = super::parse_cheapshark_games(r#"{"36": {"deals": [{"dealID": "d620", "storeID": "9", "price": "9.99"}]}}"#);
@@ -2963,7 +2989,7 @@ pub(crate) mod unit {
             ..Default::default()
         };
         let answered = super::assign_cheapest(std::slice::from_mut(&mut item), &[(0, "1".to_string())], &games, &stores);
-        assert_eq!(answered, vec![0]); // answered, but no offer invented
+        assert!(answered.is_empty()); // no offer invented, no price target re-armed
         assert!(item.cheapest.is_none());
     }
 

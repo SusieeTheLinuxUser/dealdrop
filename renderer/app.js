@@ -1280,9 +1280,12 @@ function seenIds (page, visibleOnly = false) {
 }
 // Store sales: sales that were on screen become seen; the rest keep only what was seen before, so a tab
 // never opened (or a sale that arrived on a tab after it was left) stays new. The format stays a flat id list.
-function salesSeenIds (sales, viewed, old) {
+function salesSeenIds (sales, viewed, old, errors = []) {
   const before = new Set(old)
-  return Object.values(sales).flatMap(list => (list ?? []).map(d => d.id).filter(id => viewed.has(id) || before.has(id)))
+  const seen = Object.values(sales).flatMap(list => (list ?? []).map(d => d.id).filter(id => viewed.has(id) || before.has(id)))
+  // On restart a failed store has no cached rows. Keep its history until it answers.
+  const failed = Object.keys(STORES).filter(store => errors.some(e => e.startsWith(STORES[store] + ' sales:')))
+  return seen.concat(old.filter(id => failed.some(store => id.startsWith(store + '-'))))
 }
 // Hot deals: keep ids already seen that are still listed, and add the rows the current filter showed.
 function dealsSeenIds (deals, visibleIds, old) {
@@ -1292,9 +1295,10 @@ function dealsSeenIds (deals, visibleIds, old) {
 }
 // Wishlist: same idea, keyed by wishlistKey — only the rows the current tab rendered become seen,
 // so a store tab that was never shown keeps its "New" tags.
-function wishlistSeenIds (wishlist, viewed, old) {
+function wishlistSeenIds (wishlist, viewed, old, errors = {}) {
   const before = new Set(old)
-  return wishlist.filter(w => w.priceInfo?.discount > 0).map(wishlistKey).filter(k => viewed.has(k) || before.has(k))
+  const seen = wishlist.filter(w => w.priceInfo?.discount > 0).map(wishlistKey).filter(k => viewed.has(k) || before.has(k))
+  return seen.concat(old.filter(key => Object.hasOwn(errors, key.split(':')[0])))
 }
 const unseen = page => newIds(seenIds(page, true), state.seen[page]) // hidden games don't light the dot
 
@@ -1303,8 +1307,8 @@ function markSeen (page) {
   if (!SEEN_PAGES.includes(page) || !state.dataLoaded) return
   if (state.seen[page] && !state.pageShown) return // never on screen: not viewed (first run still records everything)
   // First run (nothing stored yet) records every store's sales; later only the tabs the user looked at
-  const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales)
-    : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist)
+  const ids = page === 'storesales' && state.seen.storesales ? salesSeenIds(state.sales, state.salesViewed, state.seen.storesales, state.sourceErrors)
+    : page === 'wishlist' && state.seen.wishlist ? wishlistSeenIds(state.wishlist, state.wishlistViewed, state.seen.wishlist, state.wishlistErrors)
     : page === 'deals' && state.seen.deals ? dealsSeenIds(state.deals, [...state.dealsViewed], state.seen.deals)
     : seenIds(page)
   if (page === 'storesales') state.salesViewed = new Set()
