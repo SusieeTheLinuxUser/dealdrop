@@ -148,6 +148,12 @@ const wrow = (store, id, discount) => ({ store, id, name: id, priceInfo: discoun
 const wlNow = [wrow('steam', 's1', 30), wrow('gog', 'g1', 50), wrow('steam', 's2', 0), wrow('gog', 'g2', null)]
 assert.equal(JSON.stringify(h.wishlistSeenIds(wlNow, new Set(['steam:s1:30']), ['gog:g1:50', 'gone:x:10'])), '["steam:s1:30","gog:g1:50"]')
 assert.equal(JSON.stringify(h.wishlistSeenIds(wlNow, new Set(['steam:s1:30']), [])), '["steam:s1:30"]') // the GOG tab was never shown
+// After a restart there are no cached GOG rows. Viewing Steam during a GOG outage
+// must not make every old GOG discount look new once the store answers again.
+const partialSales = h.salesSeenIds({ steam: [{ id: 'steam-1' }], gog: [] }, new Set(['steam-1']), ['gog-7', 'steam-2'], ['GOG sales: HTTP 503'])
+const partialWishlist = h.wishlistSeenIds([wrow('steam', '1', 30)], new Set(['steam:1:30']), ['gog:7:50', 'steam:2:30'], { gog: 'HTTP 503' })
+assert.deepEqual([[...partialSales], [...partialWishlist]], [['steam-1', 'gog-7'], ['steam:1:30', 'gog:7:50']])
+assert.deepEqual([...h.newIds(['gog:7:50', 'gog:8:40'], partialWishlist)], ['gog:8:40'])
 h.state.wishlist = []; h.state.settings.hidden = []
 
 const items = [
