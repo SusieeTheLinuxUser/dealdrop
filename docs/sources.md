@@ -24,7 +24,7 @@ It supplies hot deals, cheaper offers in other stores and lowest-ever prices. It
 - Per poll at most 250 Steam games (`STEAM_LOOKUP_CAP`) and 30 title matches (`TITLE_LOOKUP_CAP`), USD prices only.
 - `cheapest` is set only if another store is strictly cheaper. The UI then opens that link first (`bestUrl`).
 - **Price targets during outages.** `attach_cheapest_in` keeps targets from firing twice when a request fails, a game is missing, a store is unknown or a lookup is pending. A missing or unreadable `deals` list also leaves that game's target alone. Even one unreadable row could be the previous cheapest offer. An explicit `deals: []`, “no such game” and rows over the caps count as answered. Other games in the same batch keep their fresh offers.
-- `carry_cheapest` keeps the last offer of unanswered games while the store's own price is unchanged. It also keeps the last lowest-ever price of any game whose price is unchanged. `carry_deal_lowest` does that for hot deals with the same deal id and price.
+- A readable offer in a partial list can still trigger a new alert. While the store's own price is unchanged, `carry_cheapest` keeps the better of the fresh and cached offers for an incomplete reply. It also keeps the last lowest-ever price of any game whose price is unchanged. `carry_deal_lowest` does that for hot deals with the same deal id and price.
 
 ## ProtonDB ratings (Linux only)
 

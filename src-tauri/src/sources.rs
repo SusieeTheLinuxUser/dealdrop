@@ -1397,14 +1397,14 @@ fn assign_cheapest(
     for &(i, ref game) in resolved {
         let Some(g) = games.get(game) else { continue }; // batch failed or no such game: unanswered
         if items[i].price_info.as_ref().is_some_and(|p| p.discount > 0) { items[i].lowest = g.lowest; }
-        if !g.offers_complete { continue; }
-        answered.push(i);
-        let (Some(price), Some(deal)) = (g.cheapest, g.deal.as_deref()) else { continue };
-        if !items[i].price_info.as_ref().is_some_and(|p| price + 0.005 < p.fin) { continue }
-        match g.deal_store.get(deal).and_then(|sid| stores.get(sid).cloned()) {
-            Some(store) => items[i].cheapest = Some(Cheapest { store, price, url: format!("https://www.cheapshark.com/redirect?dealID={deal}") }),
-            None => { answered.pop(); } // the deal's store is unknown: treat as unanswered
+        // A partial list can prove a price drop, but cannot prove an earlier offer ended.
+        if let (Some(price), Some(deal)) = (g.cheapest, g.deal.as_deref()) {
+            if items[i].price_info.as_ref().is_some_and(|p| price + 0.005 < p.fin) {
+                let Some(store) = g.deal_store.get(deal).and_then(|sid| stores.get(sid).cloned()) else { continue };
+                items[i].cheapest = Some(Cheapest { store, price, url: format!("https://www.cheapshark.com/redirect?dealID={deal}") });
+            }
         }
+        if g.offers_complete { answered.push(i); }
     }
     answered
 }
@@ -2337,6 +2337,34 @@ pub(crate) mod unit {
             assert_eq!(next.contains_key("steam:620"), stays_fired, "{body}");
             fired = next;
         }
+    }
+
+    #[test]
+    fn a_partial_offer_list_can_trigger_a_new_target_once() {
+        use super::{Cheapest, Price, WishItem};
+        use std::collections::{HashMap, HashSet};
+        let stores = HashMap::from([("1".into(), "GOG".into())]);
+        let targets = HashMap::from([("steam:620".into(), 5.0)]);
+        let games = super::parse_cheapshark_games(r#"{"36":{"deals":[
+            {"dealID":"a","storeID":"1","price":null},
+            {"dealID":"b","storeID":"1","price":"4.00"}
+        ]}}"#);
+        let mut rows = [WishItem {
+            store: "steam".into(), id: "620".into(),
+            price_info: Some(Price { fin: 10.0, currency: Some("USD".into()), ..Default::default() }),
+            ..Default::default()
+        }];
+        let mut prev = rows.clone();
+        prev[0].cheapest = Some(Cheapest { price: 8.0, ..Default::default() });
+        let answered = super::assign_cheapest(&mut rows, &[(0, "36".into())], &games, &stores);
+        assert!(answered.is_empty());
+        crate::carry_cheapest(&mut rows, &prev, &[0]);
+        let unanswered = HashSet::from([crate::sale_key(&rows[0])]);
+        let (hits, fired) = crate::target_hits(&rows, &targets, &HashMap::new(), &[], &unanswered);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 4.0);
+        assert_eq!(rows[0].cheapest.as_ref().unwrap().store, "GOG");
+        assert!(crate::target_hits(&rows, &targets, &fired, &[], &unanswered).0.is_empty());
     }
 
     #[test]
