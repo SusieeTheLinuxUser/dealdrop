@@ -584,13 +584,10 @@ fn answered_rows(items: &[WishItem], errors: &HashMap<String, String>) -> Vec<Wi
     items.iter().filter(|w| !errors.contains_key(&w.store)).cloned().collect()
 }
 
-/// CheapShark gave no answer for the `unanswered` items this poll (a failed request, or past the lookup cap):
-/// keep the last cheaper offer while the store's own price is unchanged, so one bad poll neither
-/// hides it nor re-arms its price target (which would notify again on the next good poll).
+/// When CheapShark's answer is missing or incomplete, keep the better of the cached and
+/// fresh offers while the store's own price is unchanged.
 /// Every item whose price is unchanged also keeps its last lowest-ever price when none came back: a failed
 /// `games?ids=` batch leaves it unset on answered items too. It only ever falls, so a fresh one wins.
-/// ponytail: an item that stays past the cap keeps an offer that may have ended, until its own price
-/// changes; rotate the lookups if that shows up.
 fn carry_cheapest(items: &mut [WishItem], prev: &[WishItem], unanswered: &[usize]) {
     let old: HashMap<(&str, &str), &WishItem> = prev.iter().map(|p| ((p.store.as_str(), p.id.as_str()), p)).collect();
     let unanswered: HashSet<usize> = unanswered.iter().copied().collect();
@@ -598,7 +595,13 @@ fn carry_cheapest(items: &mut [WishItem], prev: &[WishItem], unanswered: &[usize
     for (i, w) in items.iter_mut().enumerate() {
         let Some(&p) = old.get(&(w.store.as_str(), w.id.as_str())) else { continue };
         if own(p) != own(w) { continue }
-        if unanswered.contains(&i) { w.cheapest = p.cheapest.clone(); }
+        if unanswered.contains(&i) {
+            if let Some(old) = &p.cheapest {
+                if w.cheapest.as_ref().is_none_or(|fresh| old.price < fresh.price) {
+                    w.cheapest = Some(old.clone());
+                }
+            }
+        }
         w.lowest = w.lowest.or(p.lowest);
     }
 }
@@ -3884,6 +3887,9 @@ mod tests {
         assert!(carried(item(20.01, "USD"), &[0]).cheapest.is_none());
         assert!(carried(item(20.0, "USD"), &[]).cheapest.is_none()); // answered by CheapShark this poll: nothing carried
         let mut fresh = item(20.0, "USD");
+        fresh.cheapest = Some(Cheapest { price: 12.0, ..Default::default() });
+        assert_eq!(carried(fresh.clone(), &[0]).cheapest.unwrap().price, 9.0);
+        assert_eq!(carried(fresh.clone(), &[]).cheapest.unwrap().price, 12.0);
         fresh.lowest = Some(5.0);
         assert_eq!(carried(fresh, &[0]).lowest, Some(5.0)); // a new lowest wins over the old one
         let mut other = item(20.0, "USD");
