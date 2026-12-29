@@ -96,7 +96,7 @@ Steps: [docs/releasing.md](docs/releasing.md). What must not go wrong:
 - Keep OS-specific code behind `cfg`, or the other two platforms stop compiling.
 - A new setting goes in both `Settings` (`main.rs`) and `DEFAULT_SETTINGS` (`app.js`), or it gets lost. Never rename a key in `Db`: old configs use them.
 - JSON for the UI is camelCase. Keep it in sync with `app.js`, which also matches source names from `run_poll` by text.
-- Every source returns a `Result`. When one fails, the poll keeps its last good data and shows an error. An empty answer doesn't prove a list is empty.
+- Every source returns a `Result`. When one fails, the poll keeps its last good data and shows an error. An empty answer doesn't prove a list is empty. A broken CheapShark offer list must never reset a price alert.
 - `SALES` (the Steam sale dates) is in `main.rs` and `app.js`. Change both.
 - In the Flatpak, anything on the host goes through `flatpak-spawn --host`, and a new host folder needs a line in the manifest.
 - When a store's API changes, also extend its `#[ignore]` live test.

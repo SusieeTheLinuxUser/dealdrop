@@ -23,7 +23,7 @@ It supplies hot deals, cheaper offers in other stores and lowest-ever prices. It
 - **Prices come from `games?ids=`,** 25 games per request, 4 requests at a time. Its offers are only in `deals[]`; the top-level `cheapest` belongs to the `steamAppID=` reply. The cheapest offer is the lowest valid price in `deals[]`, with that deal's id and store.
 - Per poll at most 250 Steam games (`STEAM_LOOKUP_CAP`) and 30 title matches (`TITLE_LOOKUP_CAP`), USD prices only.
 - `cheapest` is set only if another store is strictly cheaper. The UI then opens that link first (`bestUrl`).
-- **"No answer" is not "no offer".** `attach_cheapest_in` returns the games CheapShark didn't answer for: a failed request, a game missing from the reply, an unknown store, or a lookup still to come. Their price targets don't re-arm. "No such game" and rows over the caps do count as answered. Requests that did get an answer keep their fresh offers, even if another one was refused.
+- **Price targets during outages.** `attach_cheapest_in` keeps targets from firing twice when a request fails, a game is missing, a store is unknown or a lookup is pending. A missing or unreadable `deals` list also leaves that game's target alone. Even one unreadable row could be the previous cheapest offer. An explicit `deals: []`, “no such game” and rows over the caps count as answered. Other games in the same batch keep their fresh offers.
 - `carry_cheapest` keeps the last offer of unanswered games while the store's own price is unchanged. It also keeps the last lowest-ever price of any game whose price is unchanged. `carry_deal_lowest` does that for hot deals with the same deal id and price.
 
 ## ProtonDB ratings (Linux only)
