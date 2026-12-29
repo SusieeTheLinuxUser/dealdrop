@@ -410,6 +410,12 @@ fn checked_categories(v: Value) -> R<Value> {
     if !v.as_object().is_some_and(|o| o.values().any(|c| c["items"].is_array())) {
         return Err("Steam featured categories reply has no item lists".into());
     }
+    // Empty lists are valid. A list of only broken rows cannot establish the
+    // first free-weekend baseline, even if a sibling category is empty.
+    let items = all_featured_items(&v);
+    if !items.is_empty() && !items.iter().any(|row| row.is_object()) {
+        return Err("Steam featured categories reply has no readable items".into());
+    }
     Ok(v)
 }
 
@@ -2370,13 +2376,19 @@ pub(crate) mod unit {
     #[test]
     fn broken_categories_do_not_seed_free_weekends_or_end_a_sale() {
         use serde_json::json;
-        for v in [json!({"success": false}), json!({}), json!({"specials": {"items": null}})] {
+        for v in [
+            json!({"success": false}), json!({}), json!({"specials": {"items": null}}),
+            json!({"specials":{"items":[7]}}),
+            json!({"specials":{"items":[null]}, "coming_soon":{"items":[]}}),
+        ] {
             let result = super::checked_categories(v);
             let (seed, _, _) = crate::priming_plan(false, &Default::default(), &[("steam-fw", result.is_ok())]);
             assert!(seed.is_empty(), "a failed response must leave the first real weekend list silent");
             assert!(result.is_err());
         }
         assert!(super::checked_categories(json!({"specials":{"items":[]}})).is_ok());
+        let mixed = json!({"specials":{"items":[null, {"name":"Free Weekend","url":"https://store.steampowered.com/app/620"}]}});
+        assert_eq!(super::steam_free_weekend_ids(&super::checked_categories(mixed).unwrap()), ["620"]);
     }
 
     #[test]
