@@ -508,7 +508,12 @@ fn sale_soon_notice(sale: &Sale) -> (String, String) {
     let dates = format!("{} – {}", day(sale.start), day(sale.end));
     let body = if sale.est { format!("Expected to start tomorrow ({dates}, dates not announced yet). Time to check your wishlist.") }
                else { format!("{dates}. Time to check your wishlist.") };
-    (format!("Steam {} starts tomorrow", sale.name), body)
+    let when = if sale.est {
+        "may start tomorrow"
+    } else {
+        "starts tomorrow"
+    };
+    (format!("Steam {} {when}", sale.name), body)
 }
 
 // ─── Poll ─────────────────────────────────────────────────────────────────────
@@ -2436,7 +2441,15 @@ mod tests {
         assert_eq!(days_from_civil((2026, 12, 31)) + 1, days_from_civil((2027, 1, 1))); // year boundary
         let winter = on((2026, 12, 16)).unwrap();
         assert_eq!(sale_soon_notice(winter), ("Steam Winter Sale starts tomorrow".into(), "Dec 17 – Jan 4. Time to check your wishlist.".into()));
-        assert!(sale_soon_notice(SALES.last().unwrap()).1.starts_with("Expected to start tomorrow (Oct 7 – Oct 14"));
+        let estimate = super::Sale {
+            name: "Autumn Sale",
+            start: "2027-10-07",
+            end: "2027-10-14",
+            est: true,
+        };
+        let (title, body) = sale_soon_notice(&estimate);
+        assert_eq!(title, "Steam Autumn Sale may start tomorrow");
+        assert!(body.starts_with("Expected to start tomorrow (Oct 7 – Oct 14"));
     }
 
     #[test]

@@ -39,7 +39,7 @@ It supplies hot deals, cheaper offers in other stores and lowest-ever prices. It
 
 - `combine_sale` says yes if any of these is true: a themed banner in Steam's spotlight, or today is inside an announced sale in the `SALES` calendar (from 10:00 Pacific on the first day to 10:00 Pacific on the last: 18:00 UTC in winter, 17:00 UTC in summer).
 - **The calendar does the real work.** During major sales Steam sends no spotlight and few big specials.
-- **`SALES` exists twice,** in `main.rs` and in `app.js`; a test fails if they differ. A row with `est: true` is a guess: it sends the "starts tomorrow" notice but never turns a sale on. When Steam announces dates, set them and `est: false` in both.
+- **`SALES` exists twice,** in `main.rs` and in `app.js`; a test fails if they differ. A row with `est: true` is a guess: its reminder says "may start tomorrow" and it never turns a sale on. When Steam announces dates, set them and `est: false` in both.
 - "Fall" must match as a whole word, or "Fallout Day Sale" becomes the Autumn Sale. In the key pattern, digits may follow it directly, as in `/sale/fall2026`.
 - One "off" poll in the middle of a sale doesn't end it for notifications. `sale_key_after_poll` forgets the sale after two in a row, so "Steam sale started" isn't sent twice. The UI does see the single "off" poll and may drop the sale theme until the next one.
 - The generic key `steam-sale` and a themed key such as `winter` count as the same sale (`is_new_sale`).

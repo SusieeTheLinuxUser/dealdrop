@@ -31,7 +31,7 @@ try {
   const today = await app.exec('return new Date().toISOString().slice(0, 10)')
   check('the app\'s clock is the day before the sale', Date.parse(`${today}T00:00:00Z`) === Date.parse(`${start}T00:00:00Z`) - 86400e3, { today, start })
   await sleep(1000)
-  check('one "starts tomorrow" notification', notes().length === 1 && /starts tomorrow/.test(notes()[0]), notes())
+  check('one sale reminder', notes().length === 1 && /(?:starts|may start) tomorrow/.test(notes()[0]), notes())
   await app.execAsync('const cb = arguments[arguments.length - 1]; window.api.checkNow().then(() => cb(true))')
   await sleep(1000)
   check('…not repeated by the next poll', notes().length === 1, notes())
