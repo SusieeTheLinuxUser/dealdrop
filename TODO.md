@@ -4,6 +4,10 @@
 
 [Steam's calendar](https://partner.steamgames.com/doc/marketing/upcoming_events) still lists the dates as TBD. Once Valve announces them, update `SALES` in both `src-tauri/src/main.rs` and `renderer/app.js` and set `est: false`. Until then, the estimated dates can trigger a heads-up but cannot start a sale or switch the theme.
 
+## Release signatures
+
+The maintainer still needs to decide whether to sign GitHub release downloads. A checksum from the same release catches a broken or swapped download. If someone compromises the repository, they can replace both the download and its checksum. A signature verified with a trusted key would protect against that.
+
 ## Desktop checks
 
 - Check how Plasma displays notifications, free DLC and loot, and seen tags on a real panel.
